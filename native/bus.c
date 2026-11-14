@@ -15,6 +15,8 @@
 #define HOST_PATH "/org/onekvm/ExtensionHost1"
 #define HOST_IFACE "org.onekvm.ExtensionHost1"
 #define HOST_ERR "org.onekvm.ExtensionHost1.Error.Failed"
+/* A package job holds the manager lock; Core retries the call. */
+#define HOST_BUSY "org.onekvm.ExtensionHost1.Error.Busy"
 #define HELPER_PATH "/org/onekvm/ExtensionHelper1"
 #define HELPER_IFACE "org.onekvm.ExtensionHelper1"
 #define CORE_NAME "org.onekvm.Core1"
@@ -74,6 +76,17 @@ static int fail(sd_bus_error *error, char *message) {
     int result = sd_bus_error_setf(error, HOST_ERR, "%s", text);
     free(message);
     return result < 0 ? result : -EIO;
+}
+
+/* Rust lock-taking calls return 1 when the manager lock is busy. */
+static int fail_status(sd_bus_error *error, int status, char *message) {
+    const char *text = message && message[0] ? message : "extension manager busy";
+    int result;
+    if (status != 1)
+        return fail(error, message);
+    result = sd_bus_error_setf(error, HOST_BUSY, "%s", text);
+    free(message);
+    return result < 0 ? result : -EBUSY;
 }
 
 static int read_string_array(sd_bus_message *message, char ***out, size_t *count) {
@@ -1199,7 +1212,7 @@ static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_er
     if (result != 0) {
         if (notify < 0 && err == NULL)
             err = strdup("notify systemd after extension reconcile failed");
-        return fail(error, err);
+        return fail_status(error, result, err);
     }
     free(err);
     if (notify < 0)
@@ -1211,7 +1224,7 @@ static int host_prewarm(sd_bus_message *message, void *userdata, sd_bus_error *e
     char *err = NULL;
     int result = onekvm_host_prewarm(userdata, &err);
     if (result != 0)
-        return fail(error, err);
+        return fail_status(error, result, err);
     free(err);
     return sd_bus_reply_method_return(message, "");
 }

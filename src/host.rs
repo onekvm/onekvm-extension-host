@@ -1076,7 +1076,9 @@ pub fn reconcile_all(host: &Host, generation: &str) -> Result<(), String> {
         .generation
         .lock()
         .map_err(|_| "host state lock is poisoned".to_string())? = generation.to_owned();
-    sys::with_lock(initialize_default_enabled_states)?;
+    // Never wait for the manager lock on the bus thread: a package job holding
+    // it calls back into this host. Core retries a busy reply.
+    sys::try_with_lock(initialize_default_enabled_states)?;
     let (mut candidates, mut failures) = read_candidates()?;
     prioritize_enabled(&mut candidates);
     let (legacy, serial) = split_legacy_starts(candidates, &mut failures);
@@ -1098,7 +1100,7 @@ pub fn reconcile_all(host: &Host, generation: &str) -> Result<(), String> {
 // barrier and will retry any failed or incomplete prewarm operation.
 pub fn prewarm() -> Result<(), String> {
     eprintln!("extension prewarm: discovering enabled legacy services");
-    sys::with_lock(initialize_default_enabled_states)?;
+    sys::try_with_lock(initialize_default_enabled_states)?;
     let (mut candidates, mut failures) = read_candidates()?;
     prioritize_enabled(&mut candidates);
     let (legacy, _) = split_legacy_starts(candidates, &mut failures);

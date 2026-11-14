@@ -134,23 +134,28 @@ pub unsafe extern "C" fn onekvm_host_reconcile_all(
     err: *mut *mut c_char,
 ) -> c_int {
     let result = host_ref(host).and_then(|host| host::reconcile_all(host, cstr(generation)?));
-    match result {
-        Ok(()) => 0,
-        Err(message) => {
-            err_ptr(err, message);
-            -1
-        }
-    }
+    lock_status(result, err)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn onekvm_host_prewarm(host: *mut c_void, err: *mut *mut c_char) -> c_int {
     let result = host_ref(host).and_then(|_| host::prewarm());
+    lock_status(result, err)
+}
+
+/// 0 on success, 1 while a package job holds the manager lock (the caller
+/// retries), otherwise -1 with `err` set.
+fn lock_status(result: Result<(), String>, err: *mut *mut c_char) -> c_int {
     match result {
         Ok(()) => 0,
         Err(message) => {
+            let busy = message == crate::sys::BUSY;
             err_ptr(err, message);
-            -1
+            if busy {
+                1
+            } else {
+                -1
+            }
         }
     }
 }

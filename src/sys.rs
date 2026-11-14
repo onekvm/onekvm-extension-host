@@ -62,6 +62,9 @@ pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, Strin
     result
 }
 
+/// The error [`try_with_lock`] returns while another process holds the lock.
+pub const BUSY: &str = "extension manager busy";
+
 /// Run a manager operation only when the global manager lock is immediately
 /// available. Feed refreshes use this path so a slow network operation cannot
 /// make every other extension request wait behind the flock indefinitely.
@@ -83,7 +86,7 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
             .raw_os_error()
             .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
         {
-            return Err("extension manager busy".into());
+            return Err(BUSY.into());
         }
         return Err(format!("lock extension manager: {error}"));
     }

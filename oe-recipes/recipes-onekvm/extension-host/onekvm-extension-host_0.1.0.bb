@@ -35,6 +35,8 @@ do_install() {
         ${D}${systemd_system_unitdir}/onekvm-plugin-update.service
     install -m0644 ${S}/packaging/onekvm-extension-image@.service \
         ${S}/packaging/onekvm-extension-image-check@.service ${D}${systemd_system_unitdir}/
+    install -Dm0644 ${S}/packaging/onekvm-extension-job@.service \
+        ${D}${systemd_system_unitdir}/onekvm-extension-job@.service
     install -d ${D}${systemd_system_unitdir}/onekvm-pre.target.requires
     ln -s ../onekvm-plugin-update.service \
         ${D}${systemd_system_unitdir}/onekvm-pre.target.requires/onekvm-plugin-update.service
@@ -103,6 +105,7 @@ FILES:${PN} += "\
     ${systemd_system_unitdir}/onekvm-plugin-update.service \
     ${systemd_system_unitdir}/onekvm-extension-image@.service \
     ${systemd_system_unitdir}/onekvm-extension-image-check@.service \
+    ${systemd_system_unitdir}/onekvm-extension-job@.service \
     ${systemd_system_unitdir}/onekvm-pre.target.requires \
     ${datadir}/onekvm \
     ${datadir}/dbus-1/system.d/org.onekvm.ExtensionHost1.conf \
