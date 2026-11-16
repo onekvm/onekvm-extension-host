@@ -38,3 +38,7 @@ RestrictRealtime=yes
 # /etc, /usr and /var. A read-only directory only makes opkg warn and skip
 # those files, and the install still reports success.
 ReadWritePaths=/etc /usr /var /data /run/onekvm /run/systemd/system
+# /etc/onekvm may link to persistent storage outside these paths. systemd
+# drops a ReadWritePaths= entry below the writable /etc without following the
+# link, so bind it to keep the target writable.
+BindPaths=/etc/onekvm

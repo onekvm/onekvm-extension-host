@@ -43,3 +43,7 @@ RestrictRealtime=yes
 # directory only makes opkg warn and skip those files. Individual extension
 # services retain their own read-only system mounts.
 ReadWritePaths=/etc /usr /var /data /run/onekvm /run/systemd/system
+# /etc/onekvm may link to persistent storage outside these paths. systemd
+# drops a ReadWritePaths= entry below the writable /etc without following the
+# link, so bind it to keep the target writable.
+BindPaths=/etc/onekvm
