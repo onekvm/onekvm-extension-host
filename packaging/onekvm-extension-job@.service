@@ -34,6 +34,7 @@ ProtectHostname=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ReadWritePaths=/etc/onekvm /etc/opkg /data /run/onekvm /run/systemd/system
-# opkg installs signed runtime dependencies in /usr.
-ReadWritePaths=/usr
+# opkg installs signed packages and runtime dependencies, which ship files in
+# /etc, /usr and /var. A read-only directory only makes opkg warn and skip
+# those files, and the install still reports success.
+ReadWritePaths=/etc /usr /var /data /run/onekvm /run/systemd/system

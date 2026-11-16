@@ -46,10 +46,12 @@ original mutation revision, so a concurrent invalidation is not lost.
 
 ## Upgrade and activation transactions
 
-The privileged package-manager host must be able to write signed runtime
-dependencies to `/usr`, including `/usr/bin`, `/usr/sbin` and libraries.
-`ProtectSystem=strict` stays enabled with `/usr` explicitly writable for that
-host; individual extension services keep their own read-only system mounts.
+The privileged package-manager host and its package jobs must be able to write
+the files that signed packages and runtime dependencies ship in `/etc`, `/usr`
+and `/var`, such as `/etc/openvpn/client` or `/etc/ppp`. opkg only warns when
+one of those directories is read-only and still reports a successful install.
+`ProtectSystem=strict` stays enabled with these directories explicitly
+writable; individual extension services keep their own read-only system mounts.
 Controller health checks must validate required runtime executables as well as
 settings. A missing runtime returns configuration exit status 78 from the
 service, which suppresses automatic restart until the installation is repaired.
