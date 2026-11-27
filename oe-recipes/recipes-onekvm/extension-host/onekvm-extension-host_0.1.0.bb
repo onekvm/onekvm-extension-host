@@ -28,6 +28,7 @@ do_install() {
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-extension
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-extension-manager
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-plugin-manager
+    install -m0755 ${S}/packaging/kvmfs ${D}${bindir}/kvmfs
 
     install -Dm0644 ${S}/packaging/onekvm-extension-host.service \
         ${D}${systemd_system_unitdir}/onekvm-extension-host.service

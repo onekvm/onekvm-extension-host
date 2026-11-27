@@ -17,6 +17,10 @@
 二进制的符号链接）。Core 调用 `/usr/bin/onekvm-extension-host`。滚动升级
 期间仍提供 `onekvm-extension-manager`。
 
+运行 `kvmfs` 查看用户数据分区的策略、实际挂载状态和申请持续写入的插件。
+`kvmfs auto` 切换到按需写入，`kvmfs rw` 切换到持续可写。
+`kvmfs holders` 可单独列出申请持续写入的插件。
+
 ## 插件市场大小
 
 下载大小按当前设备的架构优先级，递归统计插件的 `Pre-Depends`、`Depends` 和
