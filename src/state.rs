@@ -203,6 +203,15 @@ pub fn prepare_runtime_dirs_as(id: &str, uid: u32, gid: u32) -> Result<(), Strin
         (Path::new(paths::RUNTIME_ROOT).join(id).join("sockets"), uid),
     ];
     for (path, owner) in directories {
+        let _write = if path.starts_with(paths::APP_DATA_ROOT)
+            && !fs::metadata(&path).is_ok_and(|meta| {
+                meta.is_dir() && meta.uid() == owner && meta.gid() == gid && meta.mode() & 0o7777 == 0o750
+            })
+        {
+            Some(crate::storage::begin_write()?)
+        } else {
+            None
+        };
         fs::create_dir_all(&path).map_err(|e| e.to_string())?;
         ensure_directory_permissions(&path, owner, gid, euid, 0o750)?;
     }

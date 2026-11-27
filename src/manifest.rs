@@ -351,6 +351,8 @@ pub struct MethodSpec {
     pub timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available_when_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_userdata: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
@@ -1148,6 +1150,11 @@ fn validate_methods(value: &Manifest) -> Result<(), String> {
     for method in value.methods.values() {
         if !paths::valid_method_name(&method.name) {
             return Err(format!("invalid public method name {:?}", method.name));
+        }
+        if method.writes_userdata
+            && (method.command.is_empty() || value.permissions.iter().any(|item| item == "opkg-admin"))
+        {
+            return Err(format!("method {:?} requires a packaged command to write userdata", method.name));
         }
         if method.command.is_empty() {
             if value.controller.is_none() {

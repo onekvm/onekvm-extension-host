@@ -101,12 +101,6 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         write_json(&feed::update_status())?;
         return Ok(());
     }
-    // The installer holds this lock until completion. Progress only reads the
-    // host's in-memory snapshot and must stay available while that job runs.
-    let progress_query = args.len() == 3
-        && args[0] == "invoke"
-        && args[1] == "plugin-marketplace"
-        && args[2] == "install_progress";
     let read_only_query = matches!(
         args[0].as_str(),
         "list"
@@ -122,7 +116,9 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
     // A local upload must pass authentication before recovery or migration
     // can modify the installed state. The local installer does both under its lock.
     let local_install = matches!(args[0].as_str(), "install-local" | "install-local-path");
-    if !progress_query && args[0] != "refresh" && !read_only_query && !local_install {
+    // The host classifies method invocations using the installed manifest and
+    // provides the write window there for CLI, API and D-Bus callers.
+    if !matches!(args[0].as_str(), "refresh" | "invoke") && !read_only_query && !local_install {
         sys::with_lock(|| {
             crate::transaction::recover_all(true)?;
             lifecycle::migrate_legacy_layout()

@@ -98,12 +98,6 @@ pub fn apply(
     }
     let extension = load_installed(id, &state.active_version)?;
     if !method.is_empty() {
-        if (extension.manifest.runtime_image.is_some()
-            || crate::runtime_identity::is_managed(&extension.manifest))
-            && crate::transaction::pending(id)
-        {
-            return Err(format!("extension {id} is changing versions"));
-        }
         let spec = extension
             .manifest
             .methods
@@ -115,7 +109,35 @@ pub fn apply(
             ));
         }
         if !spec.command.is_empty() {
+            // Installed releases before the method field used the same
+            // command contract. The request body cannot select this policy.
+            let legacy_edid_write = id == "edid-editor"
+                && matches!(method, "save" | "delete")
+                && spec.command == ["bin/onekvm-extension-edid-editor", method];
+            if (spec.writes_userdata || legacy_edid_write)
+                && !extension.manifest.permissions.iter().any(|permission| permission == "opkg-admin")
+            {
+                return sys::try_with_lock(|| {
+                    crate::transaction::recover_all(false)?;
+                    let current = read_state(id)?;
+                    if state.revision != current.revision || state.active_version != current.active_version {
+                        return Err(format!("extension {id} changed before invoking {method}"));
+                    }
+                    let result = apply_command_method(&extension, &state, spec, request);
+                    match (result, crate::storage::sync_method_write()) {
+                        (result, Ok(())) => result,
+                        (Ok(_), Err(error)) => Err(error),
+                        (Err(method), Err(sync)) => Err(format!("{method}; userdata: {sync}")),
+                    }
+                });
+            }
+            if crate::transaction::pending(id) {
+                return Err(format!("extension {id} is changing versions"));
+            }
             return apply_command_method(&extension, &state, spec, request);
+        }
+        if crate::transaction::pending(id) {
+            return Err(format!("extension {id} is changing versions"));
         }
     }
     if extension.manifest.is_environment() {

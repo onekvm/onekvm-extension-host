@@ -268,16 +268,28 @@ fn mounted_read_only() -> Result<bool, String> {
     result.ok_or_else(|| format!("no F2FS mount at {MOUNT}"))
 }
 
+pub fn sync_method_write() -> Result<(), String> {
+    if Path::new(AUTO_READY).is_file() {
+        sync_userdata()?;
+    }
+    Ok(())
+}
+
+fn sync_userdata() -> Result<(), String> {
+    let mount = File::open(MOUNT).map_err(|err| err.to_string())?;
+    if unsafe { libc::syncfs(mount.as_raw_fd()) } != 0 {
+        return Err(format!("sync userdata: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// Caller holds the remount lock.
 fn apply(read_only: bool) -> Result<(), String> {
     if mounted_read_only()? == read_only {
         return Ok(());
     }
     if read_only {
-        let mount = File::open(MOUNT).map_err(|err| err.to_string())?;
-        if unsafe { libc::syncfs(mount.as_raw_fd()) } != 0 {
-            return Err(format!("sync userdata: {}", io::Error::last_os_error()));
-        }
+        sync_userdata()?;
     }
     let options = if read_only {
         "remount,ro"
