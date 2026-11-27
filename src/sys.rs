@@ -44,22 +44,7 @@ fn child_command(program: &str) -> Result<Command, String> {
 }
 
 pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
-    if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .open(paths::LOCK_PATH)
-        .map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("lock extension manager".into());
-    }
-    let result = fn_();
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    result
+    with_write_lock(0, fn_)
 }
 
 /// The error [`try_with_lock`] returns while another process holds the lock.
@@ -69,6 +54,29 @@ pub const BUSY: &str = "extension manager busy";
 /// available. Feed refreshes use this path so a slow network operation cannot
 /// make every other extension request wait behind the flock indefinitely.
 pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
+    with_write_lock(libc::LOCK_NB, fn_)
+}
+
+fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let manager = manager_lock(options)?;
+    let write = crate::storage::begin_write()?;
+    let result = f();
+    drop(manager);
+    drop(write);
+    result
+}
+
+pub fn with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _manager = manager_lock(0)?;
+    f()
+}
+
+pub fn try_with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _manager = manager_lock(libc::LOCK_NB)?;
+    f()
+}
+
+fn manager_lock(options: i32) -> Result<File, String> {
     if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -79,7 +87,7 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
         .mode(0o600)
         .open(paths::LOCK_PATH)
         .map_err(|e| e.to_string())?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | options) };
     if result != 0 {
         let error = io::Error::last_os_error();
         if error
@@ -90,9 +98,7 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
         }
         return Err(format!("lock extension manager: {error}"));
     }
-    let result = fn_();
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    result
+    Ok(file)
 }
 
 pub fn runtime_ids() -> Result<(u32, u32), String> {

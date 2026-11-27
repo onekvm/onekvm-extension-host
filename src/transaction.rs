@@ -452,6 +452,18 @@ pub fn failed(snapshot: &Snapshot, error: String) -> Result<(), String> {
     }
 }
 
+/// The holder inventory is valid only after package state is settled.
+pub fn require_settled() -> Result<(), String> {
+    match fs::read_dir(ROOT) {
+        Ok(mut entries) => match entries.next().transpose().map_err(|e| e.to_string())? {
+            Some(entry) => Err(format!("unresolved extension transaction: {}", entry.path().display())),
+            None => Ok(()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("inspect extension transactions: {e}")),
+    }
+}
+
 /// Called under the manager lock before a new mutation, or before host startup.
 pub fn recover_all(restart: bool) -> Result<(), String> {
     let entries = match fs::read_dir(ROOT) {

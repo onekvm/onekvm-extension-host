@@ -30,6 +30,8 @@ commands:
   configure <id>  (JSON request on stdin)
   refresh
   feed-status
+  storage-write-holders
+  storage-mode [status|auto|rw|reconcile]
   install <onekvm-extension-name> [--enable-after-install=true|false]
   install-local [--enable-after-install=true|false]  (IPK or IPKS on stdin)
   inspect-local-path <staged-path>
@@ -43,6 +45,13 @@ commands:
 pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err(usage(argv0).into());
+    }
+    if args[0] == "storage-write-broker" && args.len() == 1 {
+        return Ok(crate::storage::broker()?);
+    }
+    if args[0] == "storage-mode" {
+        let value = crate::storage::command(&args[1..])?;
+        return Ok(write_json(&value)?);
     }
     if args[0].starts_with("update-") {
         let value = sys::with_lock(|| crate::update::command(args, &mut io::stdin()))?;
@@ -68,6 +77,7 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         "install",
         "refresh",
         "feed-status",
+        "storage-write-holders",
         "install-local",
         "inspect-local-path",
         "install-local-path",
@@ -100,6 +110,7 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
             | "detail"
             | "status"
             | "feed-status"
+            | "storage-write-holders"
             | "inspect-local-path"
     );
     // A local upload must pass authentication before recovery or migration
@@ -113,6 +124,10 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_err(|err| format!("migrate extension configuration: {err}"))?;
     }
     match args[0].as_str() {
+        "storage-write-holders" => {
+            require_len(args, 1, "storage-write-holders takes no arguments")?;
+            write_json(&sys::with_inventory_lock(crate::storage::holders)?)?;
+        }
         "load-network-module" => {
             require_len(args, 2, "load-network-module requires <module>")?;
             crate::dbus_client::load_network_module(&args[1])?;

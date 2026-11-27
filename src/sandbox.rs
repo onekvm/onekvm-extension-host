@@ -45,6 +45,7 @@ pub fn sandbox_arguments(
         "--property=SystemCallArchitectures=native".into(),
         "--property=UMask=0027".into(),
         format!("--property=ReadOnlyPaths={}", extension.root.display()),
+        "--property=InaccessiblePaths=-/run/onekvm/userdata-write.sock".into(),
         format!(
             "--property=ReadOnlyPaths={} {}",
             paths::APP_DATA_ROOT,

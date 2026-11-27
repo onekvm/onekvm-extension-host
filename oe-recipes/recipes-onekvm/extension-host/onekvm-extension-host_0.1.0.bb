@@ -37,6 +37,11 @@ do_install() {
         ${S}/packaging/onekvm-extension-image-check@.service ${D}${systemd_system_unitdir}/
     install -Dm0644 ${S}/packaging/onekvm-extension-job@.service \
         ${D}${systemd_system_unitdir}/onekvm-extension-job@.service
+    install -m0644 ${S}/packaging/onekvm-userdata-* ${D}${systemd_system_unitdir}/
+    install -d ${D}${systemd_system_unitdir}/onekvm.target.wants
+    for unit in onekvm-userdata-write.socket onekvm-userdata-reconcile.timer; do
+        ln -s ../$unit ${D}${systemd_system_unitdir}/onekvm.target.wants/$unit
+    done
     install -d ${D}${systemd_system_unitdir}/onekvm-pre.target.requires
     ln -s ../onekvm-plugin-update.service \
         ${D}${systemd_system_unitdir}/onekvm-pre.target.requires/onekvm-plugin-update.service
@@ -98,6 +103,7 @@ RPROVIDES:${PN} += "onekvm-plugin-manager"
 RPROVIDES:${PN} += "onekvm-extension-runtime-image"
 RDEPENDS:${PN} += "shadow"
 RPROVIDES:${PN} += "onekvm-extension-dedicated-account"
+RPROVIDES:${PN} += "onekvm-extension-storage-continuous-write"
 RREPLACES:${PN} += "onekvm-plugin-manager"
 RCONFLICTS:${PN} += "onekvm-plugin-manager"
 
@@ -107,6 +113,8 @@ FILES:${PN} += "\
     ${systemd_system_unitdir}/onekvm-extension-image-check@.service \
     ${systemd_system_unitdir}/onekvm-extension-job@.service \
     ${systemd_system_unitdir}/onekvm-pre.target.requires \
+    ${systemd_system_unitdir}/onekvm-userdata-* \
+    ${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-* \
     ${datadir}/onekvm \
     ${datadir}/dbus-1/system.d/org.onekvm.ExtensionHost1.conf \
     ${datadir}/dbus-1/system-services/org.onekvm.ExtensionHost1.service \

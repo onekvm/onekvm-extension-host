@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const CONTINUOUS_WRITE: &str = "storage-continuous-write";
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -594,11 +596,14 @@ fn installed_versions_at(apps: &Path, id: &str) -> Result<Vec<String>, String> {
     let mut versions = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            && paths::valid_version(&entry.file_name().to_string_lossy())
-            && entry.path().join("manifest.json").is_file()
-        {
-            versions.push(entry.file_name().to_string_lossy().into_owned());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() && paths::valid_version(&name) {
+            match fs::metadata(entry.path().join("manifest.json")) {
+                Ok(metadata) if metadata.is_file() => versions.push(name),
+                Ok(_) => return Err(format!("invalid manifest path for {id}/{name}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("inspect manifest for {id}/{name}: {e}")),
+            }
         }
     }
     versions.sort();
@@ -719,7 +724,7 @@ pub fn runtime_architecture() -> String {
 }
 
 fn validate_manifest(value: &Manifest) -> Result<(), String> {
-    if value.manifest_version < 0 || value.manifest_version > 1 {
+    if !(0..=2).contains(&value.manifest_version) {
         return Err(format!(
             "unsupported manifest version {}",
             value.manifest_version
@@ -736,6 +741,12 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
             "unsupported plugin API version {}",
             value.api_version
         ));
+    }
+    let continuous_write = value.permissions.iter().filter(|p| *p == CONTINUOUS_WRITE).count();
+    if continuous_write != usize::from(value.manifest_version == 2)
+        || continuous_write != 0 && value.api_version != 2
+    {
+        return Err("storage-continuous-write requires manifest_version 2 and api_version 2, and must appear once".into());
     }
     if !value.author.is_empty() && (value.author.trim() != value.author || value.author.len() > 120)
     {

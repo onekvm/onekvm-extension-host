@@ -31,6 +31,7 @@ pub struct PackagePreview {
     pub package_name: String,
     pub architecture: String,
     pub bundle: bool,
+    pub permissions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<LocalPackageContent>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -112,6 +113,7 @@ fn path_clean(path: &Path) -> String {
 }
 
 pub fn inspect_local_path(filename: &str) -> Result<PackagePreview, String> {
+    let _write = crate::storage::begin_write()?;
     validate_local_upload_path(filename)?;
     let value = inspect_local_upload(filename)?;
     if value.bundle {
@@ -130,6 +132,7 @@ pub fn inspect_local_path(filename: &str) -> Result<PackagePreview, String> {
         package_name: value.info.name.clone(),
         architecture: value.info.architecture.clone(),
         bundle: value.bundle,
+        permissions: value.info.manifest.permissions.clone(),
         packages: local_package_contents(&value),
         preview_icon_data_url: value.info.preview_icon_data_url.clone(),
     })
@@ -786,6 +789,7 @@ fn apply_opkg_line(phase: &str, line: &str, installed: &mut u32, packages: u32, 
 }
 
 pub fn install_local(stdin: &mut dyn Read, enable_after_install: Option<bool>) -> Result<(), String> {
+    let _write = crate::storage::begin_write()?;
     fs::create_dir_all(paths::OPKG_CACHE).map_err(|e| e.to_string())?;
     let path = unique_temp_file(paths::OPKG_CACHE, "local-extension-")?;
     let mut file = fs::File::create(&path).map_err(|e| e.to_string())?;
@@ -875,6 +879,12 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
             .map_err(|e| format!("installed extension failed validation: {e}"))?;
         if installed.manifest.runtime_image != info.manifest.runtime_image {
             return Err("installed runtime image declaration differs from the authenticated package".into());
+        }
+        let has_continuous_write = |manifest: &crate::manifest::Manifest| {
+            manifest.permissions.iter().any(|p| p == crate::manifest::CONTINUOUS_WRITE)
+        };
+        if has_continuous_write(&installed.manifest) != has_continuous_write(&info.manifest) {
+            return Err("installed storage permission differs from the authenticated package".into());
         }
         crate::runtime_image::record_authenticated(&info.manifest)?;
         if !info.manifest.kernel_modules.is_empty() {
@@ -970,15 +980,14 @@ pub fn remove_package(name: &str) -> Result<(), String> {
     let id = package_name.trim_start_matches("onekvm-extension-");
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        let mut state = read_state(id)?;
-        stop_before_removal(id, &state)?;
-        sys::opkg(&["remove", &package_name])?;
-        crate::runtime_image::forget_authenticated(id)?;
-        state = read_state(id)?;
-        state.enabled = false;
-        state.active_version.clear();
-        state.revision += 1;
-        write_state(id, &state)
+        remove_transaction(id, |state| {
+            sys::opkg(&["remove", &package_name])?;
+            crate::runtime_image::forget_authenticated(id)?;
+            state.enabled = false;
+            state.active_version.clear();
+            state.revision += 1;
+            write_state(id, state)
+        })
     })
 }
 
@@ -991,30 +1000,46 @@ pub fn purge(id: &str) -> Result<(), String> {
     }
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        let state = read_state(id)?;
-        stop_before_removal(id, &state)?;
-        let package_name = format!("onekvm-extension-{id}");
-        if package_installed(&package_name) {
-            sys::opkg(&["remove", &package_name])?;
-        }
-        crate::runtime_image::forget_authenticated(id)?;
-        for name in [
-            Path::new(paths::APPS_ROOT).join(id),
-            Path::new(paths::APP_DATA_ROOT).join(id),
-            Path::new(paths::RUNTIME_ROOT).join(id),
-        ] {
-            if let Err(err) = remove_extension_tree(&name) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    return Err(err.to_string());
+        remove_transaction(id, |_| {
+            let package_name = format!("onekvm-extension-{id}");
+            if package_installed(&package_name) {
+                sys::opkg(&["remove", &package_name])?;
+            }
+            crate::runtime_image::forget_authenticated(id)?;
+            for name in [
+                Path::new(paths::APPS_ROOT).join(id),
+                Path::new(paths::APP_DATA_ROOT).join(id),
+                Path::new(paths::RUNTIME_ROOT).join(id),
+            ] {
+                if let Err(err) = remove_extension_tree(&name) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(err.to_string());
+                    }
                 }
             }
-        }
-        match fs::remove_file(paths::state_path(id)) {
-            Ok(()) => crate::contributions::changed(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => crate::contributions::changed(),
-            Err(err) => Err(err.to_string()),
-        }
+            match fs::remove_file(paths::state_path(id)) {
+                Ok(()) => crate::contributions::changed(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => crate::contributions::changed(),
+                Err(err) => Err(err.to_string()),
+            }
+        })
     })
+}
+
+fn remove_transaction(
+    id: &str,
+    remove: impl FnOnce(&mut crate::state::PluginState) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut snapshot = crate::transaction::Snapshot::begin(id)?;
+    let result = (|| {
+        stop_before_removal(id, &snapshot.state)?;
+        snapshot.capture()?;
+        remove(&mut read_state(id)?)
+    })();
+    match result {
+        Ok(()) => snapshot.commit(),
+        Err(error) => crate::transaction::failed(&snapshot, error),
+    }
 }
 
 // Core's CLI children have CAP_CHOWN, but deliberately lack DAC_OVERRIDE.

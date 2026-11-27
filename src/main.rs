@@ -31,6 +31,7 @@ mod runtime_identity;
 mod sandbox;
 mod settings;
 mod state;
+mod storage;
 mod sys;
 mod system_plugin;
 mod transaction;
@@ -71,7 +72,10 @@ fn is_host_binary(argv0: &str) -> bool {
 }
 
 fn run_host() -> Result<(), Box<dyn std::error::Error>> {
-    host::repair_permissions()?;
+    {
+        let _write = storage::begin_write()?;
+        host::repair_permissions()?;
+    }
     // A package job (onekvm-extension-job@.service) may hold the lock across a
     // Core restart, which restarts this host. That job recovered interrupted
     // transactions before it started and needs this host to finish, so do not

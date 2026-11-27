@@ -42,6 +42,7 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "onekvm-ui",
     "onekvm-extension-host",
     crate::runtime_identity::PACKAGE_CAPABILITY,
+    crate::storage::PACKAGE_CAPABILITY,
     "onekvm-extension-runtime-image",
     "onekvm-extension-npu-runtime",
     "onekvm-plugin-manager",
@@ -150,6 +151,17 @@ pub fn inspect_ipk(
         })
     {
         return Err("dedicated runtime account requires the onekvm-extension-dedicated-account dependency".into());
+    }
+    if manifest.permissions.iter().any(|permission| permission == crate::manifest::CONTINUOUS_WRITE)
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::storage::PACKAGE_CAPABILITY && dep.compare.is_empty()
+        })
+    {
+        return Err(format!(
+            "{} requires the {} package dependency",
+            crate::manifest::CONTINUOUS_WRITE,
+            crate::storage::PACKAGE_CAPABILITY
+        ));
     }
     let preview = extract_preview_icon(
         data.reader(&mut file).map_err(|e| e.to_string())?,

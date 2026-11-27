@@ -1,0 +1,10 @@
+[Unit]
+Description=Recheck OneKVM userdata write policy
+ConditionPathExists=/mnt/storage/onekvm/userdata-write-policy
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=onekvm.target
