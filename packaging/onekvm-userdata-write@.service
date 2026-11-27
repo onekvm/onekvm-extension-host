@@ -1,7 +1,7 @@
 [Unit]
 Description=OneKVM userdata write lease
-OnSuccess=onekvm-userdata-reconcile.timer
-OnFailure=onekvm-userdata-reconcile.timer
+OnSuccess=onekvm-userdata-reconcile.service
+OnFailure=onekvm-userdata-reconcile.service
 
 [Service]
 ExecStart=/usr/bin/onekvm-extension-host storage-write-broker

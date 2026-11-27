@@ -34,10 +34,10 @@ pub const EXTENSION_PACKAGE_METADATA: &str = "/data/pkg-state/extensions";
 pub const UPLOAD_ROOT: &str = "/var/tmp/onekvm/extension-uploads";
 pub const LEGACY_CONFIG: &str = "/var/lib/onekvm/extensions/config";
 pub const LEGACY_STATE: &str = "/var/lib/onekvm/extensions/state";
-pub const CATALOG_CACHE: &str = "/data/onekvm/plugin-catalog.json";
-pub const MARKETPLACE_CACHE: &str = "/data/onekvm/plugin-marketplace.json";
 /// Marketplace icons by content hash; Core serves them at `/api/extension-icons/`.
 pub const MARKETPLACE_ICONS: &str = "/data/onekvm/plugin-marketplace-icons";
+pub const CATALOG_CACHE: &str = "plugin-catalog.json";
+pub const MARKETPLACE_CACHE: &str = "plugin-marketplace.json";
 pub const ONEKVM_CONFIG: &str = "/etc/onekvm/config.json";
 #[allow(dead_code)]
 pub const SYSTEMD_RUN: &str = "/bin/systemd-run";
@@ -59,6 +59,16 @@ pub fn state_path(id: &str) -> PathBuf {
 
 pub fn app_root(id: &str, version: &str) -> PathBuf {
     Path::new(APPS_ROOT).join(id).join(version)
+}
+
+pub fn cache_path(name: &str) -> PathBuf {
+    let directory = if Path::new("/usr/lib/systemd/system/onekvm-nanokvm-userdata.service").is_file()
+    {
+        "/run/onekvm"
+    } else {
+        "/data/onekvm"
+    };
+    Path::new(directory).join(name)
 }
 
 pub fn helper_unit(id: &str) -> String {

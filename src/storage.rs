@@ -5,6 +5,7 @@ use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -15,6 +16,8 @@ use crate::{manifest, paths, state, sys, system_plugin, transaction};
 
 const MOUNT: &str = "/mnt/storage";
 const POLICY: &str = "/mnt/storage/onekvm/userdata-write-policy";
+const AUTO_READY: &str = "/run/onekvm/userdata-auto-ready";
+const NANO_BOOT: &str = "/usr/lib/systemd/system/onekvm-nanokvm-userdata.service";
 const LEASE_LOCK: &str = "/run/onekvm/userdata-write.lock";
 const REMOUNT_LOCK: &str = "/run/onekvm/userdata-remount.lock";
 const SOCKET: &str = "/run/onekvm/userdata-write.sock";
@@ -30,11 +33,21 @@ enum Mode {
 
 impl Mode {
     fn read() -> Result<Self, String> {
+        let ready = Path::new(AUTO_READY).try_exists().map_err(|err| err.to_string())?;
+        if !ready && Path::new(NANO_BOOT).try_exists().map_err(|err| err.to_string())? {
+            return Ok(Self::Rw);
+        }
         match fs::read_to_string(POLICY) {
             Ok(value) if value.trim() == "auto" => Ok(Self::Auto),
             Ok(value) if value.trim() == "rw" => Ok(Self::Rw),
             Ok(_) => Err("invalid userdata write policy".into()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::Rw),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if ready {
+                    Ok(Self::Auto)
+                } else {
+                    Ok(Self::Rw)
+                }
+            }
             Err(err) => Err(format!("read userdata write policy: {err}")),
         }
     }
@@ -140,8 +153,7 @@ pub fn begin_write() -> Result<WriteLease, String> {
         lock: Some(lock),
         broker: None,
     };
-    // An invalid policy still lets the administrator regain write access.
-    if matches!(Mode::read(), Ok(Mode::Auto)) {
+    if Mode::read()? == Mode::Auto {
         let mut stream = UnixStream::connect(SOCKET)
             .map_err(|err| format!("connect to userdata write service: {err}"))?;
         stream
@@ -169,18 +181,67 @@ fn read_reply(broker: &mut impl BufRead) -> Result<(), String> {
 
 impl Drop for WriteLease {
     fn drop(&mut self) {
+        if let Err(err) = self.finish() {
+            eprintln!("{err}");
+        }
+    }
+}
+
+impl WriteLease {
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         drop(self.lock.take());
-        if let Some(broker) = &mut self.broker {
-            let result = broker
+        if let Some(mut broker) = self.broker.take() {
+            broker
                 .get_ref()
                 .shutdown(Shutdown::Write)
                 .map_err(|err| err.to_string())
-                .and_then(|()| read_reply(broker));
-            if let Err(err) = result {
-                eprintln!("{err}");
-            }
+                .and_then(|()| read_reply(&mut broker))?;
         }
+        Ok(())
     }
+}
+
+/// A service holds stdin open for the duration of an operation. The pipe
+/// reaches EOF on both explicit release and process exit.
+pub fn lease_stdio() -> Result<(), String> {
+    let mut lease = begin_write()?;
+    reply(Ok(()))?;
+    io::copy(&mut io::stdin(), &mut io::sink()).map_err(|err| err.to_string())?;
+    lease.finish()
+}
+
+pub fn run_with_write(args: &[String]) -> Result<(), String> {
+    let (command, args) = args.split_first().ok_or("storage-with-write requires a command")?;
+
+    let mut lease = begin_write()?;
+    let descriptors = [
+        lease.lock.as_ref().map(AsRawFd::as_raw_fd),
+        lease.broker.as_ref().map(|broker| broker.get_ref().as_raw_fd()),
+    ];
+    let mut process = Command::new(command);
+    process.args(args);
+    // The executing command retains the lease if the wrapper dies while
+    // waiting for it. Do not pass these descriptors to unrelated commands.
+    unsafe {
+        process.pre_exec(move || {
+            for fd in descriptors.into_iter().flatten() {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let status = process.status().map_err(|err| format!("{command}: {err}"))?;
+    let storage = lease.finish();
+    if !status.success() {
+        if let Err(err) = storage {
+            eprintln!("{err}");
+        }
+        use std::os::unix::process::ExitStatusExt;
+        std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+    }
+    storage
 }
 
 fn mounted_read_only() -> Result<bool, String> {
@@ -223,8 +284,21 @@ fn apply(read_only: bool) -> Result<(), String> {
     } else {
         "remount,rw"
     };
-    let mount = Command::new("/usr/bin/mount")
-        .args(["-i", "-o", options, MOUNT])
+    let mut mount = Command::new("/usr/bin/mount");
+    mount.args(["-i", "-o", options, MOUNT]);
+    // The superblock mode is shared across namespaces. Change only a private
+    // copy of the per-mount flags so that restarted services never inherit a
+    // read-only flag that would outlive their next write window.
+    unsafe {
+        mount.pre_exec(|| {
+            if libc::unshare(libc::CLONE_NEWNS) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    let mount = mount
         .output()
         .map_err(|err| format!("remount userdata: {err}"))?;
     if !mount.status.success() {
@@ -254,11 +328,11 @@ fn protect_inventory(mode: Mode) -> Result<Vec<Holder>, String> {
     }
 }
 
-fn reconcile() -> Result<(), String> {
-    if !matches!(Mode::read(), Ok(Mode::Auto)) {
+fn reconcile(wait: bool) -> Result<(), String> {
+    if Mode::read()? != Mode::Auto {
         return Ok(());
     }
-    let result = sys::try_with_inventory_lock(|| {
+    let check = || {
         // A package mutation owns the manager lock for the whole transaction.
         // Configuration writers own a shared lease, even in explicit rw mode.
         let _leases = match open_lock(LEASE_LOCK, libc::LOCK_EX | libc::LOCK_NB) {
@@ -268,7 +342,8 @@ fn reconcile() -> Result<(), String> {
         };
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
         protect_inventory(Mode::read()?).map(|_| ())
-    });
+    };
+    let result = if wait { sys::with_inventory_lock(check) } else { sys::try_with_inventory_lock(check) };
     match result {
         Err(err) if err == sys::BUSY => Ok(()),
         result => result,
@@ -291,10 +366,53 @@ pub fn broker() -> Result<(), String> {
     })();
     reply(acquire)?;
     // Close on normal completion and when the caller exits unexpectedly.
-    io::stdin()
+    let received = io::stdin()
         .read(&mut command)
         .map_err(|err| err.to_string())?;
-    reply(reconcile())
+    let result = reconcile(false);
+    // On client death there may be nobody left to receive a reply.
+    if let Err(err) = &result {
+        eprintln!("{err}");
+    }
+    if received == 0 && result.is_ok() {
+        // The peer may have crashed, or closed only its write half.
+        // Reconciliation already succeeded in both cases.
+        let _ = reply(Ok(()));
+        Ok(())
+    } else {
+        reply(result)
+    }
+}
+
+fn activate_default() -> Result<(), String> {
+    let cmdline = fs::read_to_string("/proc/cmdline").map_err(|err| err.to_string())?;
+    let args: Vec<_> = cmdline.split_ascii_whitespace().collect();
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|err| err.to_string())?;
+    let f2fs_nano = mountinfo.lines().any(|line| {
+        let Some((mount, filesystem)) = line.split_once(" - ") else { return false };
+        let mount: Vec<_> = mount.split_whitespace().collect();
+        mount.get(3..5) == Some(&["/storage", MOUNT])
+            && filesystem.starts_with("f2fs /dev/mmcblk0p4 ")
+    });
+    if !args.iter().any(|arg| matches!(*arg, "rauc.slot=A" | "rauc.slot=B"))
+        || !args.contains(&"overlayrootrwdev=/dev/mmcblk0p4")
+        || args.iter().any(|arg| arg.starts_with("onekvm.recovery") || *arg == "onekvm.nfsroot=1")
+        || !f2fs_nano
+    {
+        return Err("automatic userdata mode requires the NanoKVM SD system mount".into());
+    }
+    mounted_read_only()?;
+    if !Path::new(SOCKET).exists() {
+        return Err("userdata write service is unavailable".into());
+    }
+    fs::write(AUTO_READY, b"").map_err(|err| err.to_string())?;
+    if Mode::read()? == Mode::Auto {
+        // Drain writers that began before the default changed. Their shared
+        // locks outlive a client crash, but they did not contact the broker.
+        // Do this outside the manager lock so package hooks can finish.
+        drop(open_lock(LEASE_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?);
+    }
+    reconcile(true)
 }
 
 fn reply(result: Result<(), String>) -> Result<(), String> {
@@ -317,7 +435,11 @@ pub fn command(args: &[String]) -> Result<serde_json::Value, String> {
         [arg] => match arg.as_str() {
             "status" => (),
             "reconcile" => {
-                reconcile()?;
+                reconcile(true)?;
+                return Ok(serde_json::Value::Null);
+            }
+            "boot" => {
+                activate_default()?;
                 return Ok(serde_json::Value::Null);
             }
             "auto" => set(Mode::Auto)?,
@@ -344,6 +466,9 @@ fn set(mode: Mode) -> Result<(), String> {
             .map_err(|err| format!("active userdata writer: {err}"))?;
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
         let selected = if mode == Mode::Auto {
+            if Path::new(NANO_BOOT).is_file() && !Path::new(AUTO_READY).is_file() {
+                return Err("NanoKVM automatic userdata mode is unavailable on this boot".into());
+            }
             if !Path::new(SOCKET).exists() || !Path::new(UNIT).exists() {
                 return Err("userdata write service is unavailable".into());
             }

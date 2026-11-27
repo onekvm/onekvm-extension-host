@@ -427,6 +427,7 @@ static int append_transient_property(sd_bus_message *message,
         result = append_bind_paths_property(message, name, value);
     } else if (strcmp(name, "ReadOnlyPaths") == 0 ||
                strcmp(name, "ReadWritePaths") == 0 ||
+               strcmp(name, "InaccessiblePaths") == 0 ||
                strcmp(name, "ExtensionDirectories") == 0 ||
                strcmp(name, "SupplementaryGroups") == 0 ||
                strcmp(name, "SystemCallArchitectures") == 0 ||

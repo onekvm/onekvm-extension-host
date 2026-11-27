@@ -49,6 +49,12 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
     if args[0] == "storage-write-broker" && args.len() == 1 {
         return Ok(crate::storage::broker()?);
     }
+    if args[0] == "storage-write-lease" && args.len() == 1 {
+        return Ok(crate::storage::lease_stdio()?);
+    }
+    if args[0] == "storage-with-write" {
+        return Ok(crate::storage::run_with_write(&args[1..])?);
+    }
     if args[0] == "storage-mode" {
         let value = crate::storage::command(&args[1..])?;
         return Ok(write_json(&value)?);

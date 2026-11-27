@@ -849,7 +849,7 @@ fn marketplace_fingerprint() -> Result<String, String> {
 }
 
 fn read_marketplace_cache(fingerprint: &str) -> Option<Value> {
-    let data = fs::read(paths::MARKETPLACE_CACHE).ok()?;
+    let data = fs::read(paths::cache_path(paths::MARKETPLACE_CACHE)).ok()?;
     let cache: MarketplaceDiskCache = serde_json::from_slice(&data).ok()?;
     if cache.version != MARKETPLACE_CACHE_VERSION || cache.fingerprint != fingerprint {
         return None;
@@ -869,7 +869,7 @@ fn write_marketplace_cache(fingerprint: &str, packages: &Value) -> Result<(), St
     .map_err(|e| e.to_string())?;
     let mut payload = payload;
     payload.push(b'\n');
-    sys::atomic_write(Path::new(paths::MARKETPLACE_CACHE), &payload, 0o600)
+    sys::atomic_write(&paths::cache_path(paths::MARKETPLACE_CACHE), &payload, 0o600)
 }
 
 fn installed_custom_icon_data_url(manifest: &Manifest) -> String {

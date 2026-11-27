@@ -59,11 +59,14 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
 
 fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let manager = manager_lock(options)?;
-    let write = crate::storage::begin_write()?;
+    let mut write = crate::storage::begin_write()?;
     let result = f();
     drop(manager);
-    drop(write);
-    result
+    match (result, write.finish()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(err)) => Err(err),
+        (Err(error), Err(err)) => Err(format!("{error}; userdata: {err}")),
+    }
 }
 
 pub fn with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {

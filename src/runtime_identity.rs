@@ -253,6 +253,21 @@ pub fn prepare(
     manifest: &Manifest,
     quiesce: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<Account>, String> {
+    let mut write = crate::storage::begin_write()?;
+    let result = prepare_with_write(manifest, quiesce);
+    match result {
+        Ok(account) => {
+            write.finish()?;
+            Ok(account)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn prepare_with_write(
+    manifest: &Manifest,
+    quiesce: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<Account>, String> {
     if !is_managed(manifest) {
         state::prepare_runtime_dirs(&manifest.id)?;
         return Ok(None);

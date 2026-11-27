@@ -40,13 +40,12 @@ do_install() {
         ${D}${systemd_system_unitdir}/onekvm-extension-job@.service
     install -m0644 ${S}/packaging/onekvm-userdata-* ${D}${systemd_system_unitdir}/
     install -d ${D}${systemd_system_unitdir}/onekvm.target.wants
-    for unit in onekvm-userdata-write.socket onekvm-userdata-reconcile.timer; do
-        ln -s ../$unit ${D}${systemd_system_unitdir}/onekvm.target.wants/$unit
-    done
+    ln -s ../onekvm-userdata-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-write.socket
     install -d ${D}${systemd_system_unitdir}/onekvm-pre.target.requires
     ln -s ../onekvm-plugin-update.service \
         ${D}${systemd_system_unitdir}/onekvm-pre.target.requires/onekvm-plugin-update.service
     install -d ${D}${datadir}/onekvm
+    printf '1\n' >${D}${datadir}/onekvm/userdata-write-protocol
     if [ -f ${S}/src/network_policy.rs ]; then
         printf '1\n' >${D}${datadir}/onekvm/extension-network-policy-v1
     fi
