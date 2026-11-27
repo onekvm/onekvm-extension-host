@@ -369,12 +369,52 @@ fn wait_until(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
     }
 }
 
-fn read_limited(mut input: impl Read) -> io::Result<Captured> {
+fn nonblocking<T: AsRawFd>(pipe: T) -> io::Result<T> {
+    let fd = pipe.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pipe)
+}
+
+fn pipe_io<T: AsRawFd, R>(
+    pipe: &mut T,
+    events: libc::c_short,
+    deadline: Instant,
+    mut operation: impl FnMut(&mut T) -> io::Result<R>,
+) -> io::Result<R> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+        }
+        match operation(pipe) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
+            result => return result,
+        }
+        let mut descriptor = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let millis = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        if unsafe { libc::poll(&mut descriptor, 1, millis) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn read_limited(mut input: impl Read + AsRawFd, deadline: Instant) -> io::Result<Captured> {
     let mut data = Vec::new();
     let mut oversized = false;
     let mut buffer = [0u8; 8192];
     loop {
-        let count = input.read(&mut buffer)?;
+        let count = pipe_io(&mut input, libc::POLLIN, deadline, |pipe| pipe.read(&mut buffer))?;
         if count == 0 {
             break;
         }
@@ -389,6 +429,25 @@ fn read_limited(mut input: impl Read) -> io::Result<Captured> {
     Ok(Captured { data, oversized })
 }
 
+fn write_capture_input(
+    mut pipe: impl Write + AsRawFd,
+    mut input: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !input.is_empty() {
+        let written = pipe_io(&mut pipe, libc::POLLOUT, deadline, |pipe| pipe.write(input))?;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "controller stdin"));
+        }
+        input = &input[written..];
+    }
+    Ok(())
+}
+
+fn timed_out<T>(result: &io::Result<T>) -> bool {
+    result.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut)
+}
+
 fn run_capture(spec: &CommandSpec, input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
     if input.len() > MAX_OUTPUT {
         return Err("controller input exceeds 1 MiB".to_owned());
@@ -400,38 +459,47 @@ fn run_capture(spec: &CommandSpec, input: &[u8], timeout: Duration) -> Result<Ve
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("start controller: {error}"))?;
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "controller stdin is unavailable".to_owned())?;
-        stdin
-            .write_all(input)
-            .map_err(|error| format!("write controller input: {error}"))?;
-        stdin
-            .flush()
-            .map_err(|error| format!("flush controller input: {error}"))?;
+    let pipes = (|| {
+        let stdin = nonblocking(child.stdin.take().expect("piped stdin"))?;
+        let stdout = nonblocking(child.stdout.take().expect("piped stdout"))?;
+        let stderr = nonblocking(child.stderr.take().expect("piped stderr"))?;
+        Ok::<_, io::Error>((stdin, stdout, stderr))
+    })();
+    let (stdin, stdout, stderr) = match pipes {
+        Ok(pipes) => pipes,
+        Err(err) => {
+            kill_process_group(&mut child);
+            return Err(format!("prepare controller pipes: {err}"));
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let (process, input_result, stdout, stderr) = thread::scope(|scope| {
+        let input_writer = scope.spawn(move || write_capture_input(stdin, input, deadline));
+        let stdout_reader = scope.spawn(move || read_limited(stdout, deadline));
+        let stderr_reader = scope.spawn(move || read_limited(stderr, deadline));
+        let process = open_pidfd(child.id()).and_then(|pidfd| {
+            poll_process(&pidfd, None, Some(deadline.saturating_duration_since(Instant::now())))
+        });
+        if !matches!(process, Ok(PollResult::ProcessExited)) {
+            kill_process_group(&mut child);
+        }
+        (process, input_writer.join(), stdout_reader.join(), stderr_reader.join())
+    });
+    if matches!(process.map_err(|err| err.to_string())?, PollResult::TimedOut) {
+        return Err("command timed out".into());
     }
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "controller stdout is unavailable".to_owned())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "controller stderr is unavailable".to_owned())?;
-    let stdout_thread = thread::spawn(move || read_limited(stdout));
-    let stderr_thread = thread::spawn(move || read_limited(stderr));
-    let status = wait_until(&mut child, timeout).map_err(|error| error.to_string());
-    let stdout = stdout_thread
-        .join()
-        .map_err(|_| "controller stdout reader panicked".to_owned())?
-        .map_err(|error| format!("read controller stdout: {error}"))?;
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| "controller stderr reader panicked".to_owned())?
-        .map_err(|error| format!("read controller stderr: {error}"))?;
-    let status = status?;
+    let input_result = input_result.map_err(|_| "controller stdin writer panicked".to_owned())?;
+    let stdout = stdout.map_err(|_| "controller stdout reader panicked".to_owned())?;
+    let stderr = stderr.map_err(|_| "controller stderr reader panicked".to_owned())?;
+    if timed_out(&input_result) || timed_out(&stdout) || timed_out(&stderr) {
+        // The command may have exited while a child still held a pipe.
+        // Keep the group ID reserved until the pipes have settled.
+        kill_process_group(&mut child);
+        return Err("command timed out".into());
+    }
+    let status = child.wait().map_err(|err| err.to_string())?;
+    let stdout = stdout.map_err(|error| format!("read controller stdout: {error}"))?;
+    let stderr = stderr.map_err(|error| format!("read controller stderr: {error}"))?;
     if stdout.oversized || stderr.oversized {
         return Err("controller output exceeds 1 MiB".to_owned());
     }
@@ -442,6 +510,11 @@ fn run_capture(spec: &CommandSpec, input: &[u8], timeout: Duration) -> Result<Ve
         } else {
             message
         });
+    }
+    if let Err(error) = input_result {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            return Err(format!("write controller input: {error}"));
+        }
     }
     Ok(stdout.data)
 }
@@ -1167,6 +1240,44 @@ mod tests {
         assert_eq!(
             run_capture(&spec, b"", Duration::from_secs(1)).unwrap_err(),
             "health probe failed"
+        );
+    }
+
+    #[test]
+    fn capture_accepts_success_after_a_command_closes_stdin() {
+        let spec = CommandSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "exec 0<&-; printf ok".into()],
+            environment: Vec::new(),
+        };
+        let input = vec![0; MAX_OUTPUT];
+        assert_eq!(
+            run_capture(&spec, &input, Duration::from_secs(1)).unwrap(),
+            b"ok"
+        );
+    }
+
+    #[test]
+    fn capture_timeout_includes_a_blocked_input_pipe() {
+        let spec = CommandSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 10".into()],
+            environment: Vec::new(),
+        };
+        let input = vec![0; MAX_OUTPUT];
+        assert_eq!(
+            run_capture(&spec, &input, Duration::from_millis(100)).unwrap_err(),
+            "command timed out",
+        );
+    }
+
+    #[test]
+    fn capture_timeout_includes_pipes_inherited_by_a_child() {
+        let spec = CommandSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 10 & exit 0".into()],
+            environment: Vec::new(),
+        };
+        assert_eq!(
+            run_capture(&spec, b"", Duration::from_millis(100)).unwrap_err(),
+            "command timed out",
         );
     }
 
