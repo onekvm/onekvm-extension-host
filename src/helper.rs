@@ -30,8 +30,10 @@ struct ManagedProcess {
     restart: String,
     stop: OwnedFd,
     running: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Result<(), String>>,
 }
+
+type Instance = Arc<Mutex<Option<ManagedProcess>>>;
 
 struct HelperState {
     id: String,
@@ -40,9 +42,10 @@ struct HelperState {
     controller: CommandSpec,
     controller_timeout: Duration,
     idle_timeout: Option<Duration>,
+    stop_timeout: Option<Duration>,
     last_activity: Mutex<Instant>,
     cgroups: CgroupManager,
-    instances: Mutex<HashMap<String, ManagedProcess>>,
+    instances: Mutex<HashMap<String, Instance>>,
 }
 
 #[derive(Clone)]
@@ -54,15 +57,14 @@ struct ManagedChild {
     child: Child,
     pidfd: OwnedFd,
     cgroup: PathBuf,
+    cleaned: bool,
 }
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         // Child::drop does not terminate the process. Keep the cgroup clean if
         // supervisor thread creation or another ownership transfer fails.
-        kill_cgroup(&self.cgroup);
-        kill_process_group(&mut self.child);
-        remove_cgroup(&self.cgroup);
+        terminate_managed(self);
     }
 }
 
@@ -95,7 +97,31 @@ fn command_from_spec(spec: &CommandSpec) -> Result<Command, String> {
         command.env(name, value);
     }
     command.process_group(0);
+    if std::env::var_os("ONEKVM_HELPER_STOP_TIMEOUT").is_some() {
+        unsafe { command.pre_exec(|| termination_mask(libc::SIG_UNBLOCK).map(|_| ())); }
+    }
     Ok(command)
+}
+
+fn termination_mask(how: libc::c_int) -> io::Result<libc::sigset_t> {
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        if libc::sigprocmask(how, &mask, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(mask)
+    }
+}
+
+fn shutdown_signal() -> io::Result<OwnedFd> {
+    let mask = termination_mask(libc::SIG_BLOCK)?;
+    let fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 impl CgroupManager {
@@ -340,9 +366,13 @@ fn remove_cgroup(path: &Path) {
 }
 
 fn terminate_managed(child: &mut ManagedChild) {
+    if child.cleaned {
+        return;
+    }
     kill_cgroup(&child.cgroup);
     kill_process_group(&mut child.child);
     remove_cgroup(&child.cgroup);
+    child.cleaned = true;
 }
 
 fn finish_managed(child: &mut ManagedChild) -> io::Result<ExitStatus> {
@@ -354,7 +384,36 @@ fn finish_managed(child: &mut ManagedChild) -> io::Result<ExitStatus> {
         libc::kill(-(child.child.id() as i32), libc::SIGKILL);
     }
     remove_cgroup(&child.cgroup);
+    child.cleaned = true;
     Ok(status)
+}
+
+fn graceful_stop(child: &mut ManagedChild, timeout: Duration) -> Result<(), String> {
+    let result = unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, child.pidfd.as_raw_fd(),
+                      libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0)
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!("send stop signal: {error}"));
+        }
+    }
+    match poll_process(&child.pidfd, None, Some(timeout)).map_err(|error| error.to_string())? {
+        PollResult::ProcessExited => {
+            let status = finish_managed(child).map_err(|error| error.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("normal stop exited with {status}"))
+            }
+        }
+        PollResult::TimedOut => Err(format!(
+            "normal stop timed out after {} seconds; process was forcibly stopped",
+            timeout.as_secs_f64()
+        )),
+        PollResult::StopRequested => unreachable!(),
+    }
 }
 
 fn wait_until(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
@@ -564,6 +623,7 @@ fn spawn_managed(
         child,
         pidfd,
         cgroup,
+        cleaned: false,
     })
 }
 
@@ -575,14 +635,16 @@ fn supervise(
     running: Arc<AtomicBool>,
     cgroups: CgroupManager,
     name: String,
-) {
+    stop_timeout: Option<Duration>,
+) -> Result<(), String> {
     running.store(true, Ordering::Release);
     loop {
         match poll_process(&child.pidfd, Some(&stop), None) {
             Ok(PollResult::StopRequested) => {
+                let result = stop_timeout.map_or(Ok(()), |timeout| graceful_stop(&mut child, timeout));
                 terminate_managed(&mut child);
                 running.store(false, Ordering::Release);
-                return;
+                return result;
             }
             Ok(PollResult::ProcessExited) => match finish_managed(&mut child) {
                 Ok(status) => {
@@ -590,14 +652,14 @@ fn supervise(
                     let should_restart =
                         restart == "always" || (restart == "on-failure" && !status.success());
                     if !should_restart {
-                        return;
+                        return Ok(());
                     }
                 }
                 Err(error) => {
                     running.store(false, Ordering::Release);
                     eprintln!("onekvm-extension-helper: wait for child: {error}");
                     if restart == "no" {
-                        return;
+                        return Ok(());
                     }
                 }
             },
@@ -607,16 +669,16 @@ fn supervise(
                 eprintln!("onekvm-extension-helper: poll child: {error}");
                 terminate_managed(&mut child);
                 if restart == "no" {
-                    return;
+                    return Ok(());
                 }
             }
         }
         match poll_stop(&stop, Duration::from_secs(1)) {
-            Ok(true) => return,
+            Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
                 eprintln!("onekvm-extension-helper: wait before restart: {error}");
-                return;
+                return Ok(());
             }
         }
         loop {
@@ -629,13 +691,13 @@ fn supervise(
                 Err(error) => {
                     eprintln!("onekvm-extension-helper: restart child: {error}");
                     match poll_stop(&stop, Duration::from_secs(1)) {
-                        Ok(true) => return,
+                        Ok(true) => return Ok(()),
                         Ok(false) => {}
                         Err(error) => {
                             eprintln!(
                                 "onekvm-extension-helper: wait after restart failure: {error}"
                             );
-                            return;
+                            return Ok(());
                         }
                     }
                 }
@@ -644,9 +706,13 @@ fn supervise(
     }
 }
 
-fn stop_managed(process: ManagedProcess) {
-    let _ = signal_stop(&process.stop);
-    let _ = process.thread.join();
+fn stop_managed(process: ManagedProcess) -> Result<(), String> {
+    signal_stop(&process.stop).map_err(|error| format!("request normal stop: {error}"))?;
+    join_managed(process)
+}
+
+fn join_managed(process: ManagedProcess) -> Result<(), String> {
+    process.thread.join().map_err(|_| "process supervisor panicked".to_owned())?
 }
 
 impl HelperState {
@@ -679,22 +745,20 @@ impl HelperState {
         if restart != "no" && restart != "on-failure" && restart != "always" {
             return Err("managed process restart policy is invalid".to_owned());
         }
-        let previous = {
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| "instance lock is poisoned")?;
-            if instances
-                .get(&name)
-                .is_some_and(|process| process.running.load(Ordering::Acquire))
-            {
-                return Ok(());
-            }
-            instances.remove(&name)
-        };
-        if let Some(previous) = previous {
-            stop_managed(previous);
+        let instance = Arc::clone(self.instances.lock().map_err(|_| "instance registry is poisoned")?
+                                  .entry(name.clone()).or_default());
+        let mut process = instance.lock().map_err(|_| "instance lock is poisoned")?;
+        if process.as_ref().is_some_and(|process| process.running.load(Ordering::Acquire)) {
+            return Ok(());
         }
+        if let Some(previous) = process.take() {
+            stop_managed(previous)?;
+        }
+        *process = Some(self.start_managed(name, spec, restart)?);
+        Ok(())
+    }
+
+    fn start_managed(&self, name: String, spec: CommandSpec, restart: String) -> Result<ManagedProcess, String> {
         let child = spawn_managed(&spec, &self.cgroups, &name)?;
         let (stop_sender, stop_receiver) = create_stop_event()
             .map_err(|error| format!("create supervisor stop event: {error}"))?;
@@ -704,6 +768,7 @@ impl HelperState {
         let thread_restart = restart.clone();
         let thread_cgroups = self.cgroups.clone();
         let thread_name = name.clone();
+        let stop_timeout = self.stop_timeout;
         let process_thread = thread::Builder::new()
             .name(format!("instance-{name}"))
             .stack_size(SUPERVISOR_STACK_SIZE)
@@ -716,73 +781,81 @@ impl HelperState {
                     thread_running,
                     thread_cgroups,
                     thread_name,
+                    stop_timeout,
                 )
             })
             .map_err(|error| format!("start supervisor thread: {error}"))?;
-        self.instances
-            .lock()
-            .map_err(|_| "instance lock is poisoned")?
-            .insert(
-                name,
-                ManagedProcess {
-                    spec,
-                    restart,
-                    stop: stop_sender,
-                    running,
-                    thread: process_thread,
-                },
-            );
-        Ok(())
+        Ok(ManagedProcess {
+            spec,
+            restart,
+            stop: stop_sender,
+            running,
+            thread: process_thread,
+        })
+    }
+
+    fn instance(&self, name: &str) -> Result<Option<Instance>, String> {
+        Ok(self.instances.lock().map_err(|_| "instance registry is poisoned")?.get(name).cloned())
     }
 
     fn remove(&self, name: &str) -> Result<(), String> {
-        let process = self
-            .instances
-            .lock()
-            .map_err(|_| "instance lock is poisoned")?
-            .remove(name);
-        if let Some(process) = process {
-            stop_managed(process);
+        if let Some(instance) = self.instance(name)? {
+            let mut process = instance.lock().map_err(|_| "instance lock is poisoned")?;
+            if let Some(process) = process.take() {
+                stop_managed(process)?;
+            }
         }
         Ok(())
     }
 
     fn remove_all(&self) -> Result<(), String> {
-        let processes: Vec<_> = self
-            .instances
-            .lock()
-            .map_err(|_| "instance lock is poisoned")?
-            .drain()
-            .map(|(_, value)| value)
-            .collect();
-        for process in processes {
-            stop_managed(process);
+        let mut instances: Vec<_> = self.instances.lock().map_err(|_| "instance registry is poisoned")?
+            .iter().map(|(name, instance)| (name.clone(), Arc::clone(instance))).collect();
+        instances.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut slots = Vec::with_capacity(instances.len());
+        for (name, instance) in &instances {
+            slots.push((name, instance.lock().map_err(|_| "instance lock is poisoned")?));
         }
-        Ok(())
+        let mut errors = Vec::new();
+        for (name, slot) in &slots {
+            if let Some(process) = slot.as_ref() {
+                if let Err(error) = signal_stop(&process.stop) {
+                    errors.push(format!("{name}: request normal stop: {error}"));
+                }
+            }
+        }
+        for (name, slot) in &mut slots {
+            if let Some(process) = slot.take() {
+                if let Err(error) = join_managed(process) {
+                    errors.push(format!("{name}: {error}"));
+                }
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
     }
 
     fn restart(&self, name: &str) -> Result<(), String> {
-        let process = self
-            .instances
-            .lock()
-            .map_err(|_| "instance lock is poisoned")?
-            .remove(name)
+        let instance = self.instance(name)?
             .ok_or_else(|| format!("managed process {name} is not registered"))?;
+        let mut slot = instance.lock().map_err(|_| "instance lock is poisoned")?;
+        let process = slot.take().ok_or_else(|| format!("managed process {name} is not registered"))?;
         let spec = process.spec.clone();
         let restart = process.restart.clone();
-        stop_managed(process);
-        self.ensure(name.to_owned(), spec, restart)
+        stop_managed(process)?;
+        *slot = Some(self.start_managed(name.to_owned(), spec, restart)?);
+        Ok(())
     }
 
     fn instances(&self) -> Result<Vec<String>, String> {
-        let mut names: Vec<_> = self
-            .instances
-            .lock()
-            .map_err(|_| "instance lock is poisoned")?
-            .iter()
-            .filter(|(_, process)| process.running.load(Ordering::Acquire))
-            .map(|(name, _)| name.clone())
-            .collect();
+        let instances: Vec<_> = self.instances.lock().map_err(|_| "instance registry is poisoned")?
+            .iter().map(|(name, instance)| (name.clone(), Arc::clone(instance))).collect();
+        let mut names = Vec::new();
+        for (name, instance) in instances {
+            let process = instance.lock().map_err(|_| "instance lock is poisoned")?;
+            if process.as_ref().is_some_and(|process| process.running.load(Ordering::Acquire)) {
+                names.push(name);
+            }
+        }
         names.sort();
         Ok(names)
     }
@@ -817,6 +890,18 @@ pub fn run(arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if idle_seconds > 3600 {
         return Err("helper idle timeout must not exceed 3600 seconds".into());
     }
+    let stop_timeout = match std::env::var("ONEKVM_HELPER_STOP_TIMEOUT") {
+        Ok(value) => {
+            let seconds: u64 = value.parse()?;
+            if !(1..=crate::manifest::MAX_STOP_TIMEOUT).contains(&seconds) {
+                return Err("invalid managed stop timeout".into());
+            }
+            Some(Duration::from_secs(seconds))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let shutdown = stop_timeout.map(|_| shutdown_signal()).transpose()?;
     let address_file = PathBuf::from(&arguments[2]);
     let cgroups = CgroupManager::discover()?;
     let state = Arc::new(HelperState {
@@ -829,19 +914,21 @@ pub fn run(arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         },
         controller_timeout: Duration::from_secs(timeout_seconds),
         idle_timeout: (idle_seconds != 0).then(|| Duration::from_secs(idle_seconds)),
+        stop_timeout,
         last_activity: Mutex::new(Instant::now()),
         cgroups,
         instances: Mutex::new(HashMap::new()),
     });
     let raw = Arc::into_raw(state);
-    let status = unsafe { crate::ffi::onekvm_helper_serve(raw as *mut std::os::raw::c_void) };
+    let shutdown_fd = shutdown.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let status = unsafe { crate::ffi::onekvm_helper_serve(raw as *mut std::os::raw::c_void, shutdown_fd) };
     let state = unsafe { Arc::from_raw(raw) };
-    let _ = state.remove_all();
+    let result = state.remove_all();
     let _ = fs::remove_file(&state.address_file);
     if status < 0 {
         return Err(format!("sd-bus helper failed ({status})").into());
     }
-    Ok(())
+    Ok(result?)
 }
 
 fn c_string(value: &str) -> *mut std::os::raw::c_char {
@@ -1299,6 +1386,7 @@ mod tests {
             },
             controller_timeout: Duration::from_secs(1),
             idle_timeout: None,
+            stop_timeout: None,
             last_activity: Mutex::new(Instant::now()),
             cgroups: CgroupManager {
                 instances: instance_root.clone(),
@@ -1319,5 +1407,56 @@ mod tests {
         state.remove_all().unwrap();
         assert!(state.instances().unwrap().is_empty());
         let _ = fs::remove_dir_all(instance_root);
+    }
+
+    #[test]
+    fn ensure_waits_for_a_restart_of_the_same_instance() {
+        let root = std::env::temp_dir().join(format!(
+            "onekvm-graceful-stop-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let state = HelperState {
+            id: "test".into(),
+            reuse_key: "test-key".into(),
+            address_file: root.join("helper.bus"),
+            controller: CommandSpec { command: vec!["/bin/true".into()], environment: Vec::new() },
+            controller_timeout: Duration::from_secs(1),
+            idle_timeout: None,
+            stop_timeout: Some(Duration::from_secs(3)),
+            last_activity: Mutex::new(Instant::now()),
+            cgroups: CgroupManager { instances: root.clone() },
+            instances: Mutex::new(HashMap::new()),
+        };
+        let spec = CommandSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), r#"
+                trap 'touch "$TEST_ROOT/stopping"; sleep 0.25; echo saved >>"$TEST_ROOT/events"; exit' TERM
+                echo started >>"$TEST_ROOT/events"
+                while :; do sleep 0.05; done
+            "#.into()],
+            environment: vec![format!("TEST_ROOT={}", root.display())],
+        };
+        let events = root.join("events");
+        let wait = |predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !predicate() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        state.ensure("worker".into(), spec.clone(), "on-failure".into()).unwrap();
+        wait(&|| events.exists());
+        thread::scope(|scope| {
+            let restart = scope.spawn(|| state.restart("worker").unwrap());
+            wait(&|| root.join("stopping").exists());
+            assert_eq!(fs::read_to_string(&events).unwrap(), "started\n");
+            let ensure = scope.spawn(|| state.ensure("worker".into(), spec, "on-failure".into()).unwrap());
+            restart.join().unwrap();
+            ensure.join().unwrap();
+        });
+        wait(&|| fs::read_to_string(&events).unwrap().lines().count() == 3);
+        assert_eq!(fs::read_to_string(&events).unwrap(), "started\nsaved\nstarted\n");
+        state.remove_all().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

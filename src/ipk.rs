@@ -44,6 +44,7 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     crate::runtime_identity::PACKAGE_CAPABILITY,
     crate::storage::PACKAGE_CAPABILITY,
     crate::storage_client::PACKAGE_CAPABILITY,
+    crate::manifest::GRACEFUL_STOP_PACKAGE,
     "onekvm-extension-runtime-image",
     "onekvm-extension-npu-runtime",
     "onekvm-plugin-manager",
@@ -174,6 +175,14 @@ pub fn inspect_ipk(
             crate::manifest::TRANSACTION_WRITE,
             crate::storage_client::PACKAGE_CAPABILITY
         ));
+    }
+    if manifest.stop_timeout_seconds.is_some()
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::manifest::GRACEFUL_STOP_PACKAGE && dep.compare.is_empty()
+        })
+    {
+        return Err(format!("stop_timeout_seconds requires the {} package dependency",
+                          crate::manifest::GRACEFUL_STOP_PACKAGE));
     }
     let preview = extract_preview_icon(
         data.reader(&mut file).map_err(|e| e.to_string())?,

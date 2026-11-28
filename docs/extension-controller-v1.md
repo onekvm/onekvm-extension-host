@@ -83,6 +83,19 @@ Core calls `ReconcileAll` only after owning `org.onekvm.Core1` and notifying
 systemd that it is ready. Revisions are monotonic and controllers must be
 idempotent because reconciliation can be retried.
 
+## Stop managed processes
+
+A v2 controller extension can set `stop_timeout_seconds` in its manifest to
+an integer from 1 to 25 seconds. The package needs the unversioned
+`onekvm-extension-graceful-stop` dependency. The OE extension class adds it.
+
+The helper sends SIGTERM to each managed instance's main process on stop,
+restart and normal unit shutdown. The process must finish saving and wait for
+its children before exiting with status 0. The host cleans up remaining
+processes when the deadline expires and returns a stop failure. A requested
+restart starts a replacement only after a successful stop. Without the
+manifest field, managed processes use immediate cleanup.
+
 ## Static file routes
 
 An extension that only contains browser assets can ask Core to host them

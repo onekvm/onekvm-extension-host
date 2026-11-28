@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 pub const CONTINUOUS_WRITE: &str = "storage-continuous-write";
 pub const TRANSACTION_WRITE: &str = "storage-transaction-write";
+pub const GRACEFUL_STOP_PACKAGE: &str = "onekvm-extension-graceful-stop";
+pub const MAX_STOP_TIMEOUT: u64 = 25;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +83,8 @@ pub struct Manifest {
     #[serde(default)]
     pub lifecycle: LifecycleHooks,
     pub controller: Option<ControllerSpec>,
+    #[serde(default, deserialize_with = "deserialize_stop_timeout", skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Methods::is_empty")]
     pub methods: Methods,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -109,6 +113,13 @@ impl Manifest {
     pub fn transaction_write(&self) -> bool {
         self.permissions.iter().any(|permission| permission == TRANSACTION_WRITE)
     }
+}
+
+fn deserialize_stop_timeout<'de, D>(input: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(input).map(Some)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -767,6 +778,14 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
     }
     if value.settings_output.is_some() && !value.transaction_write() {
         return Err("runtime settings_output requires storage-transaction-write".into());
+    }
+    if let Some(seconds) = value.stop_timeout_seconds {
+        if value.api_version != 2
+            || value.controller.is_none()
+            || !(1..=MAX_STOP_TIMEOUT).contains(&seconds)
+        {
+            return Err(format!("stop_timeout_seconds requires a v2 controller and a timeout from 1 to {MAX_STOP_TIMEOUT} seconds"));
+        }
     }
     if !value.author.is_empty() && (value.author.trim() != value.author || value.author.len() > 120)
     {

@@ -108,6 +108,7 @@ RDEPENDS:${PN} += "shadow"
 RPROVIDES:${PN} += "onekvm-extension-dedicated-account"
 RPROVIDES:${PN} += "onekvm-extension-storage-continuous-write"
 RPROVIDES:${PN} += "onekvm-extension-storage-transaction-write"
+RPROVIDES:${PN} += "onekvm-extension-graceful-stop"
 RREPLACES:${PN} += "onekvm-plugin-manager"
 RCONFLICTS:${PN} += "onekvm-plugin-manager"
 

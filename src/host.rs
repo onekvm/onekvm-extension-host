@@ -1621,6 +1621,10 @@ fn ensure_helper(
         "controller"
     };
     let mut reuse_key = format!("sandbox-v4:{}:{mode}", extension.manifest.version);
+    let stop_timeout = extension.manifest.stop_timeout_seconds;
+    if let Some(seconds) = stop_timeout {
+        reuse_key.push_str(&format!(":stop={seconds}"));
+    }
     if let Some(account) = account {
         reuse_key.push_str(&format!(":uid={}", account.id));
     }
@@ -1662,8 +1666,8 @@ fn ensure_helper(
         format!("--unit={}", paths::helper_unit(id)),
         format!("--slice={}", paths::EXTENSIONS_SLICE),
         "--property=Restart=no".into(),
-        "--property=KillMode=control-group".into(),
-        "--property=TimeoutStopSec=5s".into(),
+        format!("--property=KillMode={}", if stop_timeout.is_some() { "mixed" } else { "control-group" }),
+        format!("--property=TimeoutStopSec={}s", stop_timeout.map_or(5, |seconds| seconds + 5)),
         "--property=BindsTo=onekvm.service".into(),
         "--property=After=onekvm.service".into(),
     ];
@@ -1701,6 +1705,9 @@ fn ensure_helper(
             .to_string_lossy()
             .into_owned(),
     ]);
+    if let Some(seconds) = stop_timeout {
+        arguments.insert(0, format!("--setenv=ONEKVM_HELPER_STOP_TIMEOUT={seconds}"));
+    }
     arguments.extend(controller_command.into_iter().skip(1));
     if let Err(error) = systemd_run(&arguments) {
         if extension.manifest.runtime_image.is_some() {

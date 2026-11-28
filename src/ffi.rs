@@ -8,7 +8,7 @@ use crate::host::{self, Host};
 
 extern "C" {
     pub fn onekvm_host_serve(host: *mut c_void) -> c_int;
-    pub fn onekvm_helper_serve(helper: *mut c_void) -> c_int;
+    pub fn onekvm_helper_serve(helper: *mut c_void, shutdown_fd: c_int) -> c_int;
 }
 
 fn err_ptr(slot: *mut *mut c_char, message: String) {
