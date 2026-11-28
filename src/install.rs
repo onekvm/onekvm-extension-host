@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -23,6 +23,99 @@ use crate::memory;
 use crate::paths;
 use crate::state::{read_state, write_state};
 use crate::sys;
+
+const OPKG_MANAGED_LIFECYCLE: &str = "ONEKVM_OPKG_MANAGED_LIFECYCLE";
+
+pub(crate) fn managed_opkg_command() -> Command {
+    let mut command = Command::new(paths::OPKG);
+    command.env(OPKG_MANAGED_LIFECYCLE, "1");
+    command
+}
+
+pub fn opkg_install_plugins(args: &[String]) -> BTreeSet<String> {
+    if std::env::var_os(OPKG_MANAGED_LIFECYCLE).is_some()
+        || args.iter().any(|arg| {
+            matches!(arg.as_str(), "--download-only" | "--noaction" | "-o" | "-d" | "--dest" | "--offline-root")
+                || arg.starts_with("--offline-root=") || arg.starts_with("--dest=")
+        })
+    {
+        return BTreeSet::new();
+    }
+    let Some(install) = args.iter().position(|arg| arg == "install") else {
+        return BTreeSet::new();
+    };
+    args[install + 1..].iter().filter_map(|argument| {
+        let package = if argument.starts_with('-') {
+            return None;
+        } else if argument.ends_with(".ipk") {
+            crate::ipk::read_package_control(Path::new(argument)).ok()?.remove("Package")?
+        } else {
+            argument.clone()
+        };
+        (package != "onekvm-extension-host" && paths::valid_package_name(&package))
+            .then(|| package.trim_start_matches("onekvm-extension-").to_owned())
+    }).collect()
+}
+
+/// The administrative opkg wrapper shares the manager lock and write window
+/// with normal installs. Release old payloads before opkg unlinks them.
+pub fn with_opkg_plugin_lifecycle(
+    plugins: &BTreeSet<String>,
+    install: impl FnOnce() -> Result<ExitStatus, String>,
+) -> Result<ExitStatus, String> {
+    let mut stopped = Vec::new();
+    let mutation = (|| {
+        for id in plugins {
+            let state = read_state(id)?;
+            let Some(extension) = crate::manifest::load_installed_optional(id, &state.active_version)? else {
+                continue;
+            };
+            let running = crate::sandbox::is_active(&paths::helper_unit(id))
+                || crate::sandbox::is_active(&paths::unit_name(id))
+                || crate::sandbox::is_active(&paths::socket_unit(id))
+                || extension.manifest.services.iter().any(|service| !service.unit.is_empty()
+                    && crate::sandbox::is_active(&service.unit));
+            if running {
+                stopped.push(id);
+                crate::dbus_client::disable_plugin(id, state.revision)?;
+                host::stop_declared_service_units(&extension.manifest, false)?;
+                host::stop_extension_runtime(id)?;
+            }
+        }
+        install()
+    })();
+    let mut errors = Vec::new();
+    for id in stopped {
+        let resume = (|| {
+            let mut state = read_state(id)?;
+            if !state.enabled {
+                return Ok(());
+            }
+            let extension = crate::manifest::load_installed_or_latest(id, &state.active_version)?
+                .ok_or_else(|| format!("extension {id} is no longer installed"))?;
+            if state.active_version != extension.manifest.version {
+                state.active_version = extension.manifest.version;
+                state.revision = state.revision.saturating_add(1);
+                write_state(id, &state)?;
+            }
+            crate::dbus_client::reconcile(id, state.revision)
+        })();
+        if let Err(error) = resume {
+            errors.push(format!("resume extension {id}: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        return mutation;
+    }
+    let error = errors.join("\n");
+    match mutation {
+        Ok(status) if status.success() => Err(error),
+        result => {
+            eprintln!("{error}");
+            result
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct PackagePreview {
@@ -602,7 +695,7 @@ pub(crate) fn run_opkg_progress(
 ) -> Result<(), String> {
     fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
-    let mut command = Command::new(paths::OPKG);
+    let mut command = managed_opkg_command();
     crate::proxy::apply(&mut command)?;
     sys::apply_opkg_download_limits(&mut command);
     command

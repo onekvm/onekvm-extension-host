@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -22,6 +22,7 @@ const LEASE_LOCK: &str = "/run/onekvm/userdata-write.lock";
 const REMOUNT_LOCK: &str = "/run/onekvm/userdata-remount.lock";
 const SOCKET: &str = "/run/onekvm/userdata-write.sock";
 const UNIT: &str = "/usr/lib/systemd/system/onekvm-userdata-write.socket";
+const REMOUNT_BUSY: &str = "userdata remount busy: ";
 pub const PACKAGE_CAPABILITY: &str = "onekvm-extension-storage-continuous-write";
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -216,8 +217,38 @@ pub fn lease_stdio() -> Result<(), String> {
 
 pub fn run_with_write(args: &[String]) -> Result<(), String> {
     let (command, args) = args.split_first().ok_or("storage-with-write requires a command")?;
+    let plugins = if command == "/usr/libexec/onekvm/opkg" {
+        crate::install::opkg_install_plugins(args)
+    } else {
+        Default::default()
+    };
+    let run = || {
+        let lease = begin_write()?;
+        let execute = || run_leased_command(command, args, &lease);
+        let status = if plugins.is_empty() {
+            execute()
+        } else {
+            crate::install::with_opkg_plugin_lifecycle(&plugins, execute)
+        }?;
+        Ok((lease, status))
+    };
+    let (mut lease, status) = if plugins.is_empty() {
+        run()?
+    } else {
+        sys::with_inventory_lock(run)?
+    };
+    let storage = lease.finish();
+    if !status.success() {
+        if let Err(err) = storage {
+            eprintln!("{err}");
+        }
+        use std::os::unix::process::ExitStatusExt;
+        std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+    }
+    storage
+}
 
-    let mut lease = begin_write()?;
+fn run_leased_command(command: &str, args: &[String], lease: &WriteLease) -> Result<ExitStatus, String> {
     let descriptors = [
         lease.lock.as_ref().map(AsRawFd::as_raw_fd),
         lease.broker.as_ref().map(|broker| broker.get_ref().as_raw_fd()),
@@ -236,16 +267,7 @@ pub fn run_with_write(args: &[String]) -> Result<(), String> {
             Ok(())
         });
     }
-    let status = process.status().map_err(|err| format!("{command}: {err}"))?;
-    let storage = lease.finish();
-    if !status.success() {
-        if let Err(err) = storage {
-            eprintln!("{err}");
-        }
-        use std::os::unix::process::ExitStatusExt;
-        std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-    }
-    storage
+    process.status().map_err(|err| format!("{command}: {err}"))
 }
 
 fn mounted_read_only() -> Result<bool, String> {
@@ -301,7 +323,7 @@ fn apply(read_only: bool) -> Result<(), String> {
         "remount,rw"
     };
     let mut mount = Command::new("/usr/bin/mount");
-    mount.args(["-i", "-o", options, MOUNT]);
+    mount.env("LC_ALL", "C").args(["-i", "-o", options, MOUNT]);
     // The superblock mode is shared across namespaces. Change only a private
     // copy of the per-mount flags so that restarted services never inherit a
     // read-only flag that would outlive their next write window.
@@ -318,10 +340,12 @@ fn apply(read_only: bool) -> Result<(), String> {
         .output()
         .map_err(|err| format!("remount userdata: {err}"))?;
     if !mount.status.success() {
-        return Err(format!(
-            "remount userdata: {}",
-            String::from_utf8_lossy(&mount.stderr).trim()
-        ));
+        let stderr = String::from_utf8_lossy(&mount.stderr);
+        let stderr = stderr.trim();
+        if read_only && stderr.starts_with("mount: /mnt/storage: mount point is busy.") {
+            return Err(format!("{REMOUNT_BUSY}{stderr}"));
+        }
+        return Err(format!("remount userdata: {stderr}"));
     }
     if mounted_read_only()? != read_only {
         return Err(format!("userdata mode did not change after {options}"));
@@ -366,6 +390,16 @@ fn reconcile(wait: bool) -> Result<(), String> {
     }
 }
 
+pub fn reconcile_service() -> Result<(), String> {
+    match reconcile(true) {
+        Err(error) if error.starts_with(REMOUNT_BUSY) => {
+            eprintln!("{error}");
+            std::process::exit(75);
+        }
+        result => result,
+    }
+}
+
 pub fn broker() -> Result<(), String> {
     // The systemd socket is root-only. This protocol accepts no paths, process
     // arguments, or requests to change the persistent policy.
@@ -385,7 +419,15 @@ pub fn broker() -> Result<(), String> {
     let received = io::stdin()
         .read(&mut command)
         .map_err(|err| err.to_string())?;
-    let result = reconcile(false);
+    let result = match reconcile(false) {
+        Err(error) if error.starts_with(REMOUNT_BUSY) => {
+            // The write finished and syncfs succeeded. The systemd completion
+            // unit retries the read-only remount after remaining users exit.
+            eprintln!("{error}");
+            Ok(())
+        }
+        result => result,
+    };
     // On client death there may be nobody left to receive a reply.
     if let Err(err) = &result {
         eprintln!("{err}");

@@ -1,10 +1,13 @@
 [Unit]
 Description=Apply OneKVM userdata write policy
 After=onekvm.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/onekvm-extension-host storage-mode reconcile
+ExecStart=/usr/bin/onekvm-extension-host storage-reconcile-service
+RestartForceExitStatus=75
+RestartSec=5s
 StandardOutput=null
 CapabilityBoundingSet=CAP_SYS_ADMIN
 NoNewPrivileges=yes

@@ -36,11 +36,16 @@ pub fn apply_opkg_download_limits(command: &mut Command) {
 /// A child with the system proxy, and for opkg the download time limits.
 fn child_command(program: &str) -> Result<Command, String> {
     let mut command = Command::new(program);
-    crate::proxy::apply(&mut command)?;
-    if program == paths::OPKG {
-        apply_opkg_download_limits(&mut command);
-    }
+    configure_child(&mut command, program)?;
     Ok(command)
+}
+
+fn configure_child(command: &mut Command, program: &str) -> Result<(), String> {
+    crate::proxy::apply(command)?;
+    if program == paths::OPKG {
+        apply_opkg_download_limits(command);
+    }
+    Ok(())
 }
 
 pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
@@ -276,7 +281,12 @@ pub fn quiet(command: &str, args: &[&str]) -> bool {
 }
 
 pub fn output(command: &str, args: &[String]) -> Result<Vec<u8>, String> {
-    let mut child = child_command(command)?;
+    command_output(Command::new(command), args)
+}
+
+pub(crate) fn command_output(mut child: Command, args: &[String]) -> Result<Vec<u8>, String> {
+    let command = child.get_program().to_string_lossy().into_owned();
+    configure_child(&mut child, &command)?;
     let result = child
         .args(args)
         .output()
@@ -287,10 +297,10 @@ pub fn output(command: &str, args: &[String]) -> Result<Vec<u8>, String> {
         let stderr = String::from_utf8_lossy(&result.stderr);
         Err(format!(
             "{}: {}",
-            Path::new(command)
+            Path::new(&command)
                 .file_name()
                 .and_then(|value| value.to_str())
-                .unwrap_or(command),
+                .unwrap_or(&command),
             stderr.trim()
         ))
     }
