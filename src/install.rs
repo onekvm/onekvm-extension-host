@@ -883,7 +883,10 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
         let has_continuous_write = |manifest: &crate::manifest::Manifest| {
             manifest.permissions.iter().any(|p| p == crate::manifest::CONTINUOUS_WRITE)
         };
-        if has_continuous_write(&installed.manifest) != has_continuous_write(&info.manifest) {
+        if has_continuous_write(&installed.manifest) != has_continuous_write(&info.manifest)
+            || installed.manifest.transaction_write() != info.manifest.transaction_write()
+            || installed.manifest.settings_output != info.manifest.settings_output
+        {
             return Err("installed storage permission differs from the authenticated package".into());
         }
         crate::runtime_image::record_authenticated(&info.manifest)?;

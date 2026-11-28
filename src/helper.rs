@@ -160,7 +160,7 @@ fn enable_subtree_controllers(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+pub(crate) fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
     let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
     if descriptor < 0 {
         return Err(io::Error::last_os_error());

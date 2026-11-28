@@ -43,6 +43,7 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "onekvm-extension-host",
     crate::runtime_identity::PACKAGE_CAPABILITY,
     crate::storage::PACKAGE_CAPABILITY,
+    crate::storage_client::PACKAGE_CAPABILITY,
     "onekvm-extension-runtime-image",
     "onekvm-extension-npu-runtime",
     "onekvm-plugin-manager",
@@ -161,6 +162,17 @@ pub fn inspect_ipk(
             "{} requires the {} package dependency",
             crate::manifest::CONTINUOUS_WRITE,
             crate::storage::PACKAGE_CAPABILITY
+        ));
+    }
+    if manifest.transaction_write()
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::storage_client::PACKAGE_CAPABILITY && dep.compare.is_empty()
+        })
+    {
+        return Err(format!(
+            "{} requires the {} package dependency",
+            crate::manifest::TRANSACTION_WRITE,
+            crate::storage_client::PACKAGE_CAPABILITY
         ));
     }
     let preview = extract_preview_icon(

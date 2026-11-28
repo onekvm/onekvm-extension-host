@@ -32,6 +32,7 @@ mod sandbox;
 mod settings;
 mod state;
 mod storage;
+mod storage_client;
 mod sys;
 mod system_plugin;
 mod transaction;

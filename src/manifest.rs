@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CONTINUOUS_WRITE: &str = "storage-continuous-write";
+pub const TRANSACTION_WRITE: &str = "storage-transaction-write";
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,6 +85,8 @@ pub struct Manifest {
     pub methods: Methods,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_reload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_output: Option<SettingsOutput>,
     #[serde(default)]
     pub settings_schema: SettingsSchema,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +105,16 @@ impl Manifest {
     pub fn is_environment(&self) -> bool {
         self.kind == "environment"
     }
+
+    pub fn transaction_write(&self) -> bool {
+        self.permissions.iter().any(|permission| permission == TRANSACTION_WRITE)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsOutput {
+    Runtime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -744,11 +757,16 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
             value.api_version
         ));
     }
-    let continuous_write = value.permissions.iter().filter(|p| *p == CONTINUOUS_WRITE).count();
-    if continuous_write != usize::from(value.manifest_version == 2)
-        || continuous_write != 0 && value.api_version != 2
+    let storage_permissions = value.permissions.iter()
+        .filter(|permission| matches!(permission.as_str(), CONTINUOUS_WRITE | TRANSACTION_WRITE))
+        .count();
+    if storage_permissions != usize::from(value.manifest_version == 2)
+        || storage_permissions != 0 && value.api_version != 2
     {
-        return Err("storage-continuous-write requires manifest_version 2 and api_version 2, and must appear once".into());
+        return Err("manifest_version 2 and api_version 2 require exactly one storage write permission".into());
+    }
+    if value.settings_output.is_some() && !value.transaction_write() {
+        return Err("runtime settings_output requires storage-transaction-write".into());
     }
     if !value.author.is_empty() && (value.author.trim() != value.author || value.author.len() > 120)
     {

@@ -1,0 +1,11 @@
+[Unit]
+Description=OneKVM extension userdata transaction
+
+[Service]
+ExecStart=/usr/bin/onekvm-extension-host storage-write-extension
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RuntimeMaxSec=90s

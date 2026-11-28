@@ -74,11 +74,19 @@ pub fn sandbox_arguments(
     }
     let mut devices = Vec::new();
     let mut supplementary_groups = Vec::new();
+    if extension.manifest.settings_output.is_some() {
+        arguments.push(format!(
+            "--setenv=ONEKVM_EXTENSION_SETTINGS_OUTPUT={}",
+            paths::runtime_settings_output(id).display()
+        ));
+    }
     if account.is_some() {
         // Core brokers access via group-owned sockets and checks the calling
         // service's registered cgroup and capabilities.
-        supplementary_groups.push("onekvm-extension");
         arguments.push("--setenv=ONEKVM_EXTENSION_RUNTIME_IDENTITY=dedicated".into());
+    }
+    if account.is_some() || extension.manifest.transaction_write() {
+        supplementary_groups.push("onekvm-extension");
     }
     if permissions.contains("device-video") {
         devices.extend(glob_paths("/dev/video*"));

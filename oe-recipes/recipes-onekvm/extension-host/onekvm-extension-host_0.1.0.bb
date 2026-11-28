@@ -41,6 +41,7 @@ do_install() {
     install -m0644 ${S}/packaging/onekvm-userdata-* ${D}${systemd_system_unitdir}/
     install -d ${D}${systemd_system_unitdir}/onekvm.target.wants
     ln -s ../onekvm-userdata-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-write.socket
+    ln -s ../onekvm-userdata-extension-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-extension-write.socket
     install -d ${D}${systemd_system_unitdir}/onekvm-pre.target.requires
     ln -s ../onekvm-plugin-update.service \
         ${D}${systemd_system_unitdir}/onekvm-pre.target.requires/onekvm-plugin-update.service
@@ -65,6 +66,8 @@ do_install() {
         ${D}${docdir}/onekvm/extension-controller-v1.md
     install -Dm0644 ${S}/docs/extension-command-method-v1.md \
         ${D}${docdir}/onekvm/extension-command-method-v1.md
+    install -Dm0644 ${S}/docs/extension-storage-write-v1.md \
+        ${D}${docdir}/onekvm/extension-storage-write-v1.md
     install -Dm0644 ${S}/docs/extension-points.md \
         ${D}${docdir}/onekvm/extension-points.md
     install -Dm0644 ${S}/docs/extension-logging-v1.md \
@@ -104,6 +107,7 @@ RPROVIDES:${PN} += "onekvm-extension-runtime-image"
 RDEPENDS:${PN} += "shadow"
 RPROVIDES:${PN} += "onekvm-extension-dedicated-account"
 RPROVIDES:${PN} += "onekvm-extension-storage-continuous-write"
+RPROVIDES:${PN} += "onekvm-extension-storage-transaction-write"
 RREPLACES:${PN} += "onekvm-plugin-manager"
 RCONFLICTS:${PN} += "onekvm-plugin-manager"
 

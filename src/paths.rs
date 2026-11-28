@@ -82,6 +82,10 @@ pub fn helper_address(id: &str) -> PathBuf {
         .join("helper.bus")
 }
 
+pub fn runtime_settings_output(id: &str) -> PathBuf {
+    Path::new(RUNTIME_ROOT).join(id).join("sockets").join(SETTINGS_OUTPUT)
+}
+
 pub fn unit_name(id: &str) -> String {
     format!("onekvm-extension-{id}.service")
 }

@@ -1,0 +1,12 @@
+[Unit]
+Description=OneKVM extension userdata write socket
+
+[Socket]
+ListenStream=/run/onekvm/extension-userdata-write.sock
+Accept=yes
+SocketGroup=onekvm-extension
+SocketMode=0660
+MaxConnections=16
+
+[Install]
+WantedBy=onekvm.target

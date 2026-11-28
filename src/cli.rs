@@ -49,6 +49,9 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
     if args[0] == "storage-write-broker" && args.len() == 1 {
         return Ok(crate::storage::broker()?);
     }
+    if args[0] == "storage-write-extension" && args.len() == 1 {
+        return Ok(crate::storage_client::serve()?);
+    }
     if args[0] == "storage-write-lease" && args.len() == 1 {
         return Ok(crate::storage::lease_stdio()?);
     }

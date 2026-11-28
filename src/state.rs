@@ -270,13 +270,17 @@ fn c_path(path: &Path) -> Result<std::ffi::CString, String> {
 fn authorization_record(manifest: &Manifest) -> Value {
     // A legacy service may also expose methods through a command helper. Keep
     // both identities stable so invoking a method cannot revoke its daemon.
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "id": manifest.id,
         "unit": paths::unit_name(&manifest.id),
         "units": [paths::unit_name(&manifest.id), paths::helper_unit(&manifest.id)],
         "capabilities": manifest.capabilities,
         "extension_points": manifest.extension_points,
-    })
+    });
+    if manifest.transaction_write() {
+        record["storage_write_version"] = Value::String(manifest.version.clone());
+    }
+    record
 }
 
 pub fn prepare_authorization(manifest: &Manifest) -> Result<(), String> {

@@ -5,6 +5,8 @@ Description=OneKVM extension lifecycle host
 BindsTo=onekvm.service
 After=dbus.socket onekvm.service
 Requires=dbus.socket
+Wants=onekvm-userdata-extension-write.socket
+After=onekvm-userdata-extension-write.socket
 
 [Service]
 Type=notify
