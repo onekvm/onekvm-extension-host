@@ -113,6 +113,10 @@ impl Manifest {
     pub fn transaction_write(&self) -> bool {
         self.permissions.iter().any(|permission| permission == TRANSACTION_WRITE)
     }
+
+    pub fn continuous_write(&self) -> bool {
+        self.permissions.iter().any(|permission| permission == CONTINUOUS_WRITE)
+    }
 }
 
 fn deserialize_stop_timeout<'de, D>(input: D) -> Result<Option<u64>, D::Error>

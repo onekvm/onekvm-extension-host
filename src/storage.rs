@@ -59,8 +59,8 @@ pub struct Holder {
     version: String,
 }
 
-/// Called only under the extension manager lock. Rebuild from the installed
-/// selection every time, including disabled extensions and native registrations.
+/// Called only under the extension manager lock. Lifecycle transactions hold
+/// a short write lease while changing enabled state and starting or stopping.
 pub fn holders() -> Result<Vec<Holder>, String> {
     transaction::require_settled()?;
     let mut selected = BTreeMap::new();
@@ -74,7 +74,11 @@ pub fn holders() -> Result<Vec<Holder>, String> {
                 {
                     continue;
                 }
-                let version = state::read_state(&id)?.active_version;
+                let state = state::read_state(&id)?;
+                if !state.enabled {
+                    continue;
+                }
+                let version = state.active_version;
                 let installed = manifest::load_installed_optional(&id, &version)?;
                 if installed.is_none()
                     && !version.is_empty()
@@ -86,10 +90,9 @@ pub fn holders() -> Result<Vec<Holder>, String> {
                     return Err(format!("selected extension {id}/{version} is missing"));
                 }
                 if let Some(installed) = installed {
-                    selected.insert(
-                        installed.manifest.id,
-                        (installed.manifest.version, installed.manifest.permissions),
-                    );
+                    if installed.manifest.continuous_write() {
+                        selected.insert(installed.manifest.id, installed.manifest.version);
+                    }
                 }
             }
         }
@@ -100,16 +103,17 @@ pub fn holders() -> Result<Vec<Holder>, String> {
         if !paths::valid_version(&plugin.version) {
             return Err(format!("invalid installed native plugin version for {id}"));
         }
-        selected.insert(id, (plugin.version, plugin.permissions));
+        if plugin.permissions.iter().any(|p| p == manifest::CONTINUOUS_WRITE)
+            && crate::sandbox::unit_enabled(&plugin.unit)?
+        {
+            selected.insert(id, plugin.version);
+        } else {
+            selected.remove(&id);
+        }
     }
     Ok(selected
         .into_iter()
-        .filter_map(|(id, (version, permissions))| {
-            permissions
-                .iter()
-                .any(|p| p == manifest::CONTINUOUS_WRITE)
-                .then_some(Holder { id, version })
-        })
+        .map(|(id, version)| Holder { id, version })
         .collect())
 }
 

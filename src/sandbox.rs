@@ -609,9 +609,13 @@ pub fn is_failed(unit: &str) -> bool {
 }
 
 pub fn is_enabled(unit: &str) -> bool {
+    unit_enabled(unit).unwrap_or(false)
+}
+
+pub fn unit_enabled(unit: &str) -> Result<bool, String> {
     unit_status(unit)
         .map(|status| status & UNIT_STATUS_ENABLED != 0)
-        .unwrap_or(false)
+        .map_err(|error| format!("{unit}: {error}"))
 }
 
 // systemd refuses to start a unit whose SupplementaryGroups names a missing

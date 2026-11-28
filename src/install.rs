@@ -880,10 +880,7 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
         if installed.manifest.runtime_image != info.manifest.runtime_image {
             return Err("installed runtime image declaration differs from the authenticated package".into());
         }
-        let has_continuous_write = |manifest: &crate::manifest::Manifest| {
-            manifest.permissions.iter().any(|p| p == crate::manifest::CONTINUOUS_WRITE)
-        };
-        if has_continuous_write(&installed.manifest) != has_continuous_write(&info.manifest)
+        if installed.manifest.continuous_write() != info.manifest.continuous_write()
             || installed.manifest.transaction_write() != info.manifest.transaction_write()
             || installed.manifest.settings_output != info.manifest.settings_output
         {

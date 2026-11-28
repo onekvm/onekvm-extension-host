@@ -1267,6 +1267,7 @@ static const sd_bus_vtable host_vtable[] = {
     SD_BUS_METHOD("CheckHealth", "st", "", host_simple, 0),
     SD_BUS_METHOD("Enable", "st", "", host_simple, 0),
     SD_BUS_METHOD("Disable", "st", "", host_simple, 0),
+    SD_BUS_METHOD("DisablePlugin", "st", "", host_simple, 0),
     SD_BUS_METHOD("Reconcile", "st", "", host_simple, 0),
     SD_BUS_METHOD("LoadNetworkModule", "st", "", host_simple, 0),
     SD_BUS_METHOD("Prewarm", "", "", host_prewarm, 0),

@@ -82,13 +82,21 @@ pub fn apply(
     if !paths::valid_id(id) {
         return Err(format!("invalid extension id {id:?}"));
     }
-    let state = read_state(id)?;
+    let mut state = read_state(id)?;
     if revision != 0 && revision != state.revision {
         return Err(format!(
             "stale extension revision {revision}; current revision is {}",
             state.revision
         ));
     }
+    let event = if event == "disable_plugin" {
+        // Treat the controller as disabled while the persisted holder stays
+        // enabled until the manager confirms the runtime has stopped.
+        state.enabled = false;
+        "disable"
+    } else {
+        event
+    };
     if method.is_empty()
         && event == "disable"
         && crate::manifest::load_installed_optional(id, &state.active_version)?.is_none()

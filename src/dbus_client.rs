@@ -73,6 +73,10 @@ pub fn disable(id: &str, revision: u64) -> Result<(), String> {
     host_simple("Disable", id, revision)
 }
 
+pub fn disable_plugin(id: &str, revision: u64) -> Result<(), String> {
+    host_simple("DisablePlugin", id, revision)
+}
+
 pub fn reconcile(id: &str, revision: u64) -> Result<(), String> {
     host_simple("Reconcile", id, revision)
 }

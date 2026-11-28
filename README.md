@@ -9,9 +9,9 @@ extension manager CLI: no arguments start `org.onekvm.ExtensionHost1`, while
 `/usr/bin/onekvm-extension-host`. `onekvm-extension-manager` remains as a
 compatibility symlink.
 
-Run `kvmfs` to see the userdata policy, mount mode and plugins requesting
-continuous writes. Use `kvmfs auto` for on-demand writes or `kvmfs rw` to keep
-userdata writable. `kvmfs holders` lists the requesting plugins.
+Run `kvmfs` to see the userdata policy, mount mode and enabled plugins holding
+continuous write access. Use `kvmfs auto` for on-demand writes or `kvmfs rw` to keep
+userdata writable. `kvmfs holders` lists these plugins.
 
 Environment packages (`kind: environment`) are ready after installation. They
 have no enable switch or resident service. Their declared kernel modules are

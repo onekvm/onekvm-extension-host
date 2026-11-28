@@ -113,6 +113,7 @@ pub unsafe extern "C" fn onekvm_host_simple(
         let (event, reason) = match method {
             "Enable" => ("enable", "enable"),
             "Disable" => ("disable", "disable"),
+            "DisablePlugin" => ("disable_plugin", "disable"),
             "Reconcile" => ("reconcile", "reconcile"),
             other => return Err(format!("unsupported host method {other}")),
         };

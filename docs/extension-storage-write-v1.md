@@ -36,5 +36,13 @@ Publish transient settings with atomic replacement at
 may contain up to 64 KiB of JSON with schema-validated read-only settings.
 
 Use a command method's `writes_userdata` flag for saves performed within an
-invoked command. Use `storage-continuous-write` for an installed extension
-that needs continuous writes.
+invoked command. Declare `storage-continuous-write` when the enabled extension
+needs continuous writes. The OE extension class adds the unversioned
+`onekvm-extension-storage-continuous-write` package dependency.
+
+The approved permission remains with the installation. In automatic mode the
+host keeps userdata writable from before startup until the extension is
+successfully disabled, including final saves and service shutdown. Stopping
+an individual service leaves its extension enabled and retains write access.
+When the last enabled holder and the last short write lease end, the host
+syncs userdata and remounts it read-only.
