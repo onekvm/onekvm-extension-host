@@ -375,6 +375,10 @@ fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>
                     .map_err(|err| FetchError::new(Failure::Rejected, err))?;
                 update_source_lists(&base, &path)?;
                 relax_opkg_list_permissions();
+                if !selected.keys.is_empty() {
+                    record_index_refresh(Path::new(paths::OPKG_LISTS), &selected.package_lists)
+                        .map_err(|err| FetchError::new(Failure::Failed, err))?;
+                }
                 validate_source_lists(&selected, &path).map_err(|err| {
                     FetchError::new(Failure::Rejected, format!("reject package feed: {err}"))
                 })
@@ -554,6 +558,18 @@ fn validate_policy_freshness(policy: &FeedPolicy) -> Result<(), String> {
         {
             return Err(format!("feed index {name} needs refreshing"));
         }
+    }
+    Ok(())
+}
+
+fn record_index_refresh(lists_root: &Path, package_lists: &[String]) -> Result<(), String> {
+    // opkg preserves the server's Last-Modified time. The local freshness
+    // window starts when opkg successfully downloads and verifies the index.
+    let refreshed_at = SystemTime::now();
+    for name in package_lists {
+        fs::File::open(lists_root.join(name))
+            .and_then(|file| file.set_modified(refreshed_at))
+            .map_err(|err| format!("record refresh of feed index {name}: {err}"))?;
     }
     Ok(())
 }
@@ -1194,14 +1210,27 @@ mod tests {
     use super::{
         custom_feed_path, custom_source_key, encode_source_file, icon_data_url_from_package_fields,
         load_feed_policy_at, manifest_from_package_fields, opkg_base_config_at,
-        parse_source_metadata, parse_url, set_path_enabled, valid_feed_source_display_name,
-        valid_icon_data_url, validate_custom_feed_text, validate_source_trust, SourceKey,
+        parse_source_metadata, parse_url, record_index_refresh, set_path_enabled,
+        valid_feed_source_display_name, valid_icon_data_url, validate_custom_feed_text,
+        validate_source_trust, SourceKey,
     };
     use crate::{feed_keys, paths};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn verified_refresh_records_local_time_without_changing_index_bytes() {
+        let root = unique_temp_dir();
+        let index = root.join("catalog");
+        fs::write(&index, b"signed index").unwrap();
+        fs::File::open(&index).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        record_index_refresh(&root, &["catalog".into()]).unwrap();
+        assert!(fs::metadata(&index).unwrap().modified().unwrap().elapsed().unwrap().as_secs() < 900);
+        assert_eq!(fs::read(&index).unwrap(), b"signed index");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn external_sources_require_explicit_trust_and_cannot_replace_metadata() {
