@@ -35,6 +35,8 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "libstdc++6",
     "libsystemd0",
     "musl",
+    "onekvm-ddns-go-storage-transaction",
+    "onekvm-extension-storage-transaction-write",
     "netbird",
     "newt",
     "npc",
@@ -958,7 +960,10 @@ mod tests {
 
     #[test]
     fn accepts_extension_companion_program_packages() {
-        let deps = parse_package_dependencies("ddns-go, frpc, cloudflared").unwrap();
+        let deps = parse_package_dependencies(
+            "ddns-go (>= 6.17.7), frpc, cloudflared, onekvm-ddns-go-storage-transaction, onekvm-extension-storage-transaction-write",
+        )
+        .unwrap();
         validate_package_dependencies(&deps, None).unwrap();
     }
 
