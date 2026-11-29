@@ -64,7 +64,24 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
 
 fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let manager = manager_lock(options)?;
-    let mut write = crate::storage::begin_write()?;
+    let write = crate::storage::begin_write()?;
+    run_with_write_lock(manager, write, f)
+}
+
+/// Defer persistent startup maintenance when the administrator selected read-only.
+pub fn try_with_startup_write_lock(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let manager = manager_lock(libc::LOCK_NB)?;
+    let Some(write) = crate::storage::begin_write_unless_read_only()? else {
+        return Ok(());
+    };
+    run_with_write_lock(manager, write, f)
+}
+
+fn run_with_write_lock<T>(
+    manager: File,
+    mut write: crate::storage::WriteLease,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let result = f();
     drop(manager);
     match (result, write.finish()) {

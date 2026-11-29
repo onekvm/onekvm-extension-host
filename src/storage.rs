@@ -150,11 +150,15 @@ pub struct WriteLease {
 }
 
 pub fn begin_write() -> Result<WriteLease, String> {
+    begin_write_unless_read_only()?.ok_or_else(|| "userdata is explicitly read-only".into())
+}
+
+pub(crate) fn begin_write_unless_read_only() -> Result<Option<WriteLease>, String> {
     if !Path::new(UNIT)
         .try_exists()
         .map_err(|err| err.to_string())?
     {
-        return Ok(WriteLease::default());
+        return Ok(Some(WriteLease::default()));
     }
     fs::create_dir_all("/run/onekvm").map_err(|err| err.to_string())?;
     let lock = open_lock(LEASE_LOCK, libc::LOCK_SH)
@@ -165,7 +169,7 @@ pub fn begin_write() -> Result<WriteLease, String> {
     };
     let mode = Mode::read()?;
     if mode == Mode::Ro {
-        return Err("userdata is explicitly read-only".into());
+        return Ok(None);
     }
     if mode == Mode::Auto {
         let mut stream = UnixStream::connect(SOCKET)
@@ -178,7 +182,7 @@ pub fn begin_write() -> Result<WriteLease, String> {
         read_reply(&mut broker)?;
         lease.broker = Some(broker);
     }
-    Ok(lease)
+    Ok(Some(lease))
 }
 
 fn read_reply(broker: &mut impl BufRead) -> Result<(), String> {

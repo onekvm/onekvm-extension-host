@@ -73,15 +73,14 @@ fn is_host_binary(argv0: &str) -> bool {
 }
 
 fn run_host() -> Result<(), Box<dyn std::error::Error>> {
-    {
-        let _write = storage::begin_write()?;
+    if let Some(_write) = storage::begin_write_unless_read_only()? {
         host::repair_permissions()?;
     }
     // A package job (onekvm-extension-job@.service) may hold the lock across a
     // Core restart, which restarts this host. That job recovered interrupted
     // transactions before it started and needs this host to finish, so do not
     // wait for it.
-    match sys::try_with_lock(|| transaction::recover_all(false)) {
+    match sys::try_with_startup_write_lock(|| transaction::recover_all(false)) {
         Err(err) if err == sys::BUSY => {
             eprintln!("extension host: a package job is running; skipping startup recovery");
         }
