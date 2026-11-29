@@ -560,13 +560,19 @@ fn set(mode: Mode) -> Result<(), String> {
         }
         let read_only = mode == Mode::Ro || (mode == Mode::Auto && holders()?.is_empty());
         let previous = fs::read(POLICY);
+        let was_read_only = mounted_read_only()?;
         apply(false)?;
         let value: &[u8] = match mode {
             Mode::Auto => b"auto\n",
             Mode::Rw => b"rw\n",
             Mode::Ro => b"ro\n",
         };
-        sys::atomic_write(Path::new(POLICY), value, 0o600)?;
+        if let Err(error) = sys::atomic_write(Path::new(POLICY), value, 0o600) {
+            if was_read_only {
+                apply(true).map_err(|restore| format!("{error}; restore read-only mount: {restore}"))?;
+            }
+            return Err(error);
+        }
         if read_only {
             if let Err(error) = apply(true) {
                 // Leave the previous policy in place if the initial transition
