@@ -36,13 +36,16 @@ enum Mode {
 impl Mode {
     fn read() -> Result<Self, String> {
         let ready = Path::new(AUTO_READY).try_exists().map_err(|err| err.to_string())?;
+        let stored = fs::read_to_string(POLICY);
+        if stored.as_ref().is_ok_and(|value| value.trim() == "ro") {
+            return Ok(Self::Ro);
+        }
         if !ready && Path::new(NANO_BOOT).try_exists().map_err(|err| err.to_string())? {
             return Ok(Self::Rw);
         }
-        match fs::read_to_string(POLICY) {
+        match stored {
             Ok(value) if value.trim() == "auto" => Ok(Self::Auto),
             Ok(value) if value.trim() == "rw" => Ok(Self::Rw),
-            Ok(value) if value.trim() == "ro" => Ok(Self::Ro),
             Ok(_) => Err("invalid userdata write policy".into()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if ready {

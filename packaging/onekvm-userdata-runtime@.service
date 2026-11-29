@@ -1,5 +1,6 @@
 [Unit]
 Description=OneKVM userdata write lease for %I
+After=onekvm-persistence.service
 StopWhenUnneeded=yes
 
 [Service]
