@@ -334,8 +334,8 @@ static int append_bind_paths_property(sd_bus_message *message, const char *name,
         } else {
             destination = word;
         }
-        /* (source, destination, ignore_enoent, recursive) */
-        result = sd_bus_message_append(message, "(ssbt)", source, destination, 0, 0);
+        /* (source, destination, ignore_enoent, mount_flags) */
+        result = sd_bus_message_append(message, "(ssbt)", source, destination, 0, UINT64_C(0));
         if (result < 0)
             goto out;
     }
@@ -474,7 +474,7 @@ static int append_transient_property(sd_bus_message *message,
                 if (result >= 0)
                     result = sd_bus_message_append(message, "(sv)",
                                                    "CPUQuotaPerSecUSec", "t",
-                                                   percent * 10000ull);
+                                                   percent * UINT64_C(10000));
             }
         }
     } else if (strcmp(name, "LimitNOFILE") == 0) {
