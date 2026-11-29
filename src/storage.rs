@@ -387,7 +387,13 @@ fn reconcile(wait: bool) -> Result<(), String> {
             Err(err) => return Err(format!("lock userdata leases: {err}")),
         };
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
-        protect_inventory(Mode::read()?).map(|_| ())
+        // The policy may change while the completion job waits for the
+        // manager or remount lock. A queued auto release owns neither manual
+        // policy once the administrator has switched to it.
+        if Mode::read()? == Mode::Auto {
+            protect_inventory(Mode::Auto)?;
+        }
+        Ok(())
     };
     let result = if wait { sys::with_inventory_lock(check) } else { sys::try_with_inventory_lock(check) };
     match result {
