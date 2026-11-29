@@ -397,6 +397,11 @@ fn reconcile(wait: bool) -> Result<(), String> {
 }
 
 pub fn reconcile_service() -> Result<(), String> {
+    // A successful synchronous release may already have remounted userdata.
+    // Avoid taking the manager lock for the duplicate completion notification.
+    if Mode::read()? == Mode::Auto && mounted_read_only()? {
+        return Ok(());
+    }
     match reconcile(true) {
         Err(error) if error.starts_with(REMOUNT_BUSY) => {
             eprintln!("{error}");
