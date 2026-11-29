@@ -147,6 +147,16 @@ pub fn apply(
         if crate::transaction::pending(id) {
             return Err(format!("extension {id} is changing versions"));
         }
+        if spec.writes_userdata {
+            return sys::try_with_lock(|| {
+                crate::transaction::recover_all(false)?;
+                let current = read_state(id)?;
+                if state.revision != current.revision || state.active_version != current.active_version {
+                    return Err(format!("extension {id} changed before invoking {method}"));
+                }
+                apply_controller(host, &extension, &current, "invoke", reason, changed_keys, method, request)
+            });
+        }
     }
     if extension.manifest.is_environment() {
         cleanup_disabled_controller(id)?;

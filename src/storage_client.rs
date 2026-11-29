@@ -42,24 +42,26 @@ pub fn serve() -> Result<(), String> {
 fn serve_client(socket: &mut UnixStream) -> Result<(), String> {
     let (pid, pidfd) = peer(socket).map_err(|err| format!("identify peer: {err}"))?;
     let mut command = [0];
-    wait(socket.as_fd(), pidfd.as_fd(), Instant::now() + WINDOW)?;
+    wait(socket.as_fd(), pidfd.as_fd(), Some(Instant::now() + WINDOW))?;
     socket.read_exact(&mut command).map_err(|err| err.to_string())?;
-    if command != *b"W" {
-        return Err("invalid write request".into());
-    }
-    authorize(pid)?;
+    let runtime = match command[0] {
+        b'W' => false,
+        b'R' => true,
+        _ => return Err("invalid write request".into()),
+    };
+    authorize(pid, runtime)?;
 
     // Enable/upgrade can already hold the manager lock while waiting for the
     // first daemon startup. The existing shared storage lease can overlap it.
     let mut lease = storage::begin_write()?;
-    let deadline = Instant::now() + WINDOW;
+    let deadline = (!runtime).then(|| Instant::now() + WINDOW);
     let result = (|| {
         if process_exited(pidfd.as_fd())? {
             return Err("peer exited".into());
         }
         // The selected version or its authorization can change while
         // acquiring the shared lease.
-        authorize(pid)?;
+        authorize(pid, runtime)?;
         socket.write_all(b"ok\n").map_err(|err| err.to_string())?;
         wait(socket.as_fd(), pidfd.as_fd(), deadline)?;
         if socket.read(&mut command).map_err(|err| err.to_string())? != 0 {
@@ -114,7 +116,7 @@ fn extension_unit(cgroup: &str) -> Option<(&str, &str)> {
     paths::valid_id(id).then_some((id, unit))
 }
 
-fn authorize(pid: u32) -> Result<(), String> {
+fn authorize(pid: u32, runtime: bool) -> Result<(), String> {
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .map_err(|err| format!("read peer cgroup: {err}"))?;
     let (id, unit) = extension_unit(&cgroup).ok_or("peer is outside a managed extension service")?;
@@ -128,7 +130,12 @@ fn authorize(pid: u32) -> Result<(), String> {
         || !current.enabled
         || current.active_version.is_empty()
         || current.active_version != authorization.storage_write_version
-        || !manifest::load_installed(id, &current.active_version)?.manifest.transaction_write()
+    {
+        return Err(format!("no current storage write authorization for {id}"));
+    }
+    let installed = manifest::load_installed(id, &current.active_version)?;
+    if !installed.manifest.transaction_write()
+        || (runtime && !installed.manifest.permissions.iter().any(|p| p == "container-admin"))
     {
         return Err(format!("no current storage write authorization for {id}"));
     }
@@ -147,14 +154,13 @@ fn process_exited(process: BorrowedFd<'_>) -> Result<bool, String> {
     }
 }
 
-fn wait(socket: BorrowedFd<'_>, process: BorrowedFd<'_>, deadline: Instant) -> Result<(), String> {
+fn wait(socket: BorrowedFd<'_>, process: BorrowedFd<'_>, deadline: Option<Instant>) -> Result<(), String> {
     let mut descriptors = [poll_descriptor(socket), poll_descriptor(process)];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("write transaction timed out".into());
-        }
-        match unsafe { libc::poll(descriptors.as_mut_ptr(), 2, remaining.as_millis() as i32 + 1) } {
+        let timeout = deadline.map_or(-1, |deadline| {
+            deadline.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
+        });
+        match unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) } {
             -1 => {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::Interrupted {

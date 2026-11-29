@@ -39,6 +39,8 @@ do_install() {
     install -Dm0644 ${S}/packaging/onekvm-extension-job@.service \
         ${D}${systemd_system_unitdir}/onekvm-extension-job@.service
     install -m0644 ${S}/packaging/onekvm-userdata-* ${D}${systemd_system_unitdir}/
+    install -Dm0644 ${S}/packaging/30-onekvm-container-write.conf \
+        ${D}${systemd_system_unitdir}/systemd-nspawn@.service.d/30-onekvm-container-write.conf
     install -d ${D}${systemd_system_unitdir}/onekvm.target.wants
     ln -s ../onekvm-userdata-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-write.socket
     ln -s ../onekvm-userdata-extension-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-extension-write.socket
@@ -108,6 +110,7 @@ RDEPENDS:${PN} += "shadow"
 RPROVIDES:${PN} += "onekvm-extension-dedicated-account"
 RPROVIDES:${PN} += "onekvm-extension-storage-continuous-write"
 RPROVIDES:${PN} += "onekvm-extension-storage-transaction-write"
+RPROVIDES:${PN} += "onekvm-extension-storage-runtime-write"
 RPROVIDES:${PN} += "onekvm-extension-graceful-stop"
 RREPLACES:${PN} += "onekvm-plugin-manager"
 RCONFLICTS:${PN} += "onekvm-plugin-manager"
@@ -119,6 +122,7 @@ FILES:${PN} += "\
     ${systemd_system_unitdir}/onekvm-extension-job@.service \
     ${systemd_system_unitdir}/onekvm-pre.target.requires \
     ${systemd_system_unitdir}/onekvm-userdata-* \
+    ${systemd_system_unitdir}/systemd-nspawn@.service.d/30-onekvm-container-write.conf \
     ${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-* \
     ${datadir}/onekvm \
     ${datadir}/dbus-1/system.d/org.onekvm.ExtensionHost1.conf \

@@ -30,6 +30,7 @@ pub const PACKAGE_CAPABILITY: &str = "onekvm-extension-storage-continuous-write"
 enum Mode {
     Auto,
     Rw,
+    Ro,
 }
 
 impl Mode {
@@ -41,6 +42,7 @@ impl Mode {
         match fs::read_to_string(POLICY) {
             Ok(value) if value.trim() == "auto" => Ok(Self::Auto),
             Ok(value) if value.trim() == "rw" => Ok(Self::Rw),
+            Ok(value) if value.trim() == "ro" => Ok(Self::Ro),
             Ok(_) => Err("invalid userdata write policy".into()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if ready {
@@ -158,7 +160,11 @@ pub fn begin_write() -> Result<WriteLease, String> {
         lock: Some(lock),
         broker: None,
     };
-    if Mode::read()? == Mode::Auto {
+    let mode = Mode::read()?;
+    if mode == Mode::Ro {
+        return Err("userdata is explicitly read-only".into());
+    }
+    if mode == Mode::Auto {
         let mut stream = UnixStream::connect(SOCKET)
             .map_err(|err| format!("connect to userdata write service: {err}"))?;
         stream
@@ -412,6 +418,9 @@ pub fn broker() -> Result<(), String> {
     }
     let acquire = (|| {
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
+        if Mode::read()? == Mode::Ro {
+            return Err("userdata is explicitly read-only".into());
+        }
         apply(false)
     })();
     reply(acquire)?;
@@ -464,13 +473,19 @@ fn activate_default() -> Result<(), String> {
         return Err("userdata write service is unavailable".into());
     }
     fs::write(AUTO_READY, b"").map_err(|err| err.to_string())?;
-    if Mode::read()? == Mode::Auto {
+    let mode = Mode::read()?;
+    if mode != Mode::Rw {
         // Drain writers that began before the default changed. Their shared
         // locks outlive a client crash, but they did not contact the broker.
         // Do this outside the manager lock so package hooks can finish.
         drop(open_lock(LEASE_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?);
     }
-    reconcile(true)
+    if mode == Mode::Ro {
+        let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
+        apply(true)
+    } else {
+        reconcile(true)
+    }
 }
 
 fn reply(result: Result<(), String>) -> Result<(), String> {
@@ -502,9 +517,10 @@ pub fn command(args: &[String]) -> Result<serde_json::Value, String> {
             }
             "auto" => set(Mode::Auto)?,
             "rw" => set(Mode::Rw)?,
-            _ => return Err("storage-mode accepts status, auto, rw or reconcile".into()),
+            "ro" => set(Mode::Ro)?,
+            _ => return Err("storage-mode accepts status, auto, rw, ro or reconcile".into()),
         },
-        _ => return Err("storage-mode accepts status, auto, rw or reconcile".into()),
+        _ => return Err("storage-mode accepts status, auto, rw, ro or reconcile".into()),
     }
     sys::with_inventory_lock(|| {
         // An inventory error is explicit even if an administrator forced rw.
@@ -523,26 +539,24 @@ fn set(mode: Mode) -> Result<(), String> {
         let _leases = open_lock(LEASE_LOCK, libc::LOCK_EX | libc::LOCK_NB)
             .map_err(|err| format!("active userdata writer: {err}"))?;
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
-        let selected = if mode == Mode::Auto {
+        if mode != Mode::Rw {
             if Path::new(NANO_BOOT).is_file() && !Path::new(AUTO_READY).is_file() {
                 return Err("NanoKVM automatic userdata mode is unavailable on this boot".into());
             }
             if !Path::new(SOCKET).exists() || !Path::new(UNIT).exists() {
                 return Err("userdata write service is unavailable".into());
             }
-            Some(holders()?)
-        } else {
-            None
-        };
+        }
+        let read_only = mode == Mode::Ro || (mode == Mode::Auto && holders()?.is_empty());
         let previous = fs::read(POLICY);
         apply(false)?;
-        let value: &[u8] = if mode == Mode::Auto {
-            b"auto\n"
-        } else {
-            b"rw\n"
+        let value: &[u8] = match mode {
+            Mode::Auto => b"auto\n",
+            Mode::Rw => b"rw\n",
+            Mode::Ro => b"ro\n",
         };
         sys::atomic_write(Path::new(POLICY), value, 0o600)?;
-        if selected.is_some_and(|holders| holders.is_empty()) {
+        if read_only {
             if let Err(error) = apply(true) {
                 // Leave the previous policy in place if the initial transition
                 // fails, for example while RAUC holds a writable file open.

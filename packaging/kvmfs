@@ -5,10 +5,10 @@ if [ "$#" -eq 0 ]; then
 fi
 if [ "$#" -eq 1 ]; then
     case "$1" in
-        status|auto|rw) exec /usr/bin/onekvm-extension storage-mode "$1" ;;
+        status|auto|rw|ro) exec /usr/bin/onekvm-extension storage-mode "$1" ;;
         holders) exec /usr/bin/onekvm-extension storage-write-holders ;;
-        -h|--help) echo 'Usage: kvmfs [status|auto|rw|holders]'; exit 0 ;;
+        -h|--help) echo 'Usage: kvmfs [status|auto|rw|ro|holders]'; exit 0 ;;
     esac
 fi
-echo 'Usage: kvmfs [status|auto|rw|holders]' >&2
+echo 'Usage: kvmfs [status|auto|rw|ro|holders]' >&2
 exit 2

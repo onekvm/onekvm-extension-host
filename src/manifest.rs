@@ -1193,9 +1193,9 @@ fn validate_methods(value: &Manifest) -> Result<(), String> {
             return Err(format!("invalid public method name {:?}", method.name));
         }
         if method.writes_userdata
-            && (method.command.is_empty() || value.permissions.iter().any(|item| item == "opkg-admin"))
+            && value.permissions.iter().any(|item| item == "opkg-admin")
         {
-            return Err(format!("method {:?} requires a packaged command to write userdata", method.name));
+            return Err(format!("method {:?} cannot use writes_userdata with opkg-admin", method.name));
         }
         if method.command.is_empty() {
             if value.controller.is_none() {

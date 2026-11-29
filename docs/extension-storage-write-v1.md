@@ -35,8 +35,13 @@ Publish transient settings with atomic replacement at
 `$ONEKVM_EXTENSION_SOCKET/settings-output.json`. This single-link regular file
 may contain up to 64 KiB of JSON with schema-validated read-only settings.
 
-Use a command method's `writes_userdata` flag for saves performed within an
-invoked command. Declare `storage-continuous-write` when the enabled extension
+A Container image transfer runs in the managed extension service for its
+entire lifetime. Its worker uses `R` in place of `W` with the same grant and
+release handshake. `R` also requires `container-admin`. The lease ends when the
+worker finishes or exits, without the short transaction's 15-second timeout.
+
+Use a method's `writes_userdata` flag for short saves performed within an
+invoked command or controller method. Declare `storage-continuous-write` when the enabled extension
 needs continuous writes. The OE extension class adds the unversioned
 `onekvm-extension-storage-continuous-write` package dependency.
 
@@ -46,3 +51,12 @@ successfully disabled, including final saves and service shutdown. Stopping
 an individual service leaves its extension enabled and retains write access.
 When the last enabled holder and the last short write lease end, the host
 syncs userdata and remounts it read-only.
+
+System services that write userdata only while running can depend on a named
+`onekvm-userdata-runtime@.service` instance. The package capability is
+`onekvm-extension-storage-runtime-write`. Add both `BindsTo=` and `After=` from
+the writing unit to its lease instance. systemd waits for the lease before
+starting the writer and stops the lease after the last dependent unit stops.
+Use a distinct instance for each independent writer. Set these dependencies
+only for services that write userdata. On NanoKVM, `kvmfs ro` rejects new write
+requests, and requires current writers to stop before the mode can be selected.

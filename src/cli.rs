@@ -31,7 +31,7 @@ commands:
   refresh
   feed-status
   storage-write-holders
-  storage-mode [status|auto|rw|reconcile]
+  storage-mode [status|auto|rw|ro|reconcile]
   install <onekvm-extension-name> [--enable-after-install=true|false]
   install-local [--enable-after-install=true|false]  (IPK or IPKS on stdin)
   inspect-local-path <staged-path>
