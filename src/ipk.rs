@@ -36,6 +36,7 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "libsystemd0",
     "musl",
     "onekvm-ddns-go-storage-transaction",
+    "onekvm-extension-storage-runtime-write",
     "onekvm-extension-storage-transaction-write",
     "netbird",
     "newt",
