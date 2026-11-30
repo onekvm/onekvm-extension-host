@@ -135,15 +135,24 @@ fn gpg(home: &Path) -> Command {
     command
 }
 
-pub fn prepare_keyring(keys: &[SourceKey]) -> Result<(), String> {
+pub fn prepare_keyring(
+    keys: &[SourceKey],
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), String> {
     prepare_keyring_at(
         Path::new("/etc/opkg/gpg"),
         Path::new("/run/onekvm/opkg-gpg"),
         keys,
+        log,
     )
 }
 
-fn prepare_keyring_at(image: &Path, runtime: &Path, keys: &[SourceKey]) -> Result<(), String> {
+fn prepare_keyring_at(
+    image: &Path,
+    runtime: &Path,
+    keys: &[SourceKey],
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), String> {
     let parent = runtime.parent().ok_or("invalid opkg keyring path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let home = TempHome::new(parent)?;
@@ -156,11 +165,23 @@ fn prepare_keyring_at(image: &Path, runtime: &Path, keys: &[SourceKey]) -> Resul
     for (index, key) in keys.iter().enumerate() {
         let input = home.0.join(format!("source-{index}.asc"));
         fs::write(&input, &key.public_key).map_err(|e| e.to_string())?;
-        let output = gpg(&home.0)
-            .args(["--import-options", "import-minimal", "--import"])
-            .arg(input)
+        let mut cmd = gpg(&home.0);
+        cmd.args(["--import-options", "import-minimal", "--import"])
+            .arg(input);
+        if let Some(log) = log {
+            log.line(&crate::catalog_load::command_line(&cmd));
+        }
+        let output = cmd
             .output()
             .map_err(|e| format!("import source public key: {e}"))?;
+        if let Some(log) = log {
+            for bytes in [&output.stdout, &output.stderr] {
+                for line in String::from_utf8_lossy(bytes).lines() {
+                    log.line(line);
+                }
+            }
+            log.line(&output.status.to_string());
+        }
         if !output.status.success() {
             return Err(format!(
                 "cannot import source public key {}",
@@ -288,7 +309,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(signed.status.success());
-        prepare_keyring_at(&image, &runtime, &[custom.clone(), custom.clone()]).unwrap();
+        prepare_keyring_at(&image, &runtime, &[custom.clone(), custom.clone()], None).unwrap();
         let verify = || {
             gpg(&runtime)
                 .arg("--verify")
@@ -306,7 +327,7 @@ mod tests {
         fs::write(&data, "Package: tampered\n").unwrap();
         assert!(!verify(), "modified indexes must fail verification");
         fs::write(&data, "Package: onekvm-extension-test\nVersion: 1.0\n").unwrap();
-        prepare_keyring_at(&image, &runtime, &[]).unwrap();
+        prepare_keyring_at(&image, &runtime, &[], None).unwrap();
         assert!(
             !verify(),
             "removed or disabled source key must no longer verify"
@@ -320,7 +341,7 @@ mod tests {
         assert!(!keys.contains(&custom.fingerprint));
         // Recreating the runtime ring models a reboot; configured keys return.
         fs::remove_dir_all(&runtime).unwrap();
-        prepare_keyring_at(&image, &runtime, &[custom]).unwrap();
+        prepare_keyring_at(&image, &runtime, &[custom], None).unwrap();
         assert!(verify());
         kill_agent(&image);
         kill_agent(&external);

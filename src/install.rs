@@ -707,6 +707,7 @@ pub(crate) fn run_opkg_progress(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    log_install_message(&crate::catalog_load::command_line(&command));
     let mut child = command.spawn().map_err(|e| format!("opkg: {e}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -777,6 +778,7 @@ pub(crate) fn run_opkg_progress(
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
+    log_install_message(&status.to_string());
     if status.success() {
         Ok(())
     } else {

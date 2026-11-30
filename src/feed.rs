@@ -103,11 +103,17 @@ pub struct AvailableExtension {
 }
 
 pub fn available_extensions() -> BTreeMap<String, AvailableExtension> {
+    available_extensions_logged(None)
+}
+
+pub fn available_extensions_logged(
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> BTreeMap<String, AvailableExtension> {
     let Ok(policy) = load_feed_policy(paths::TRUSTED_FEEDS) else {
         return BTreeMap::new();
     };
     if validate_policy_freshness(&policy).is_err() {
-        if refresh_if_stale().is_err() {
+        if refresh_with_policy(false, log).is_err() {
             return BTreeMap::new();
         }
     }
@@ -248,11 +254,11 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn refresh() -> Result<(), String> {
-    refresh_with_policy(true)
+    refresh_with_policy(true, None)
 }
 
 pub fn refresh_if_stale() -> Result<(), String> {
-    refresh_with_policy(false)
+    refresh_with_policy(false, None)
 }
 
 pub fn update_status() -> serde_json::Value {
@@ -267,7 +273,10 @@ pub fn update_status() -> serde_json::Value {
     })
 }
 
-fn refresh_with_policy(force: bool) -> Result<(), String> {
+pub fn refresh_with_policy(
+    force: bool,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), String> {
     crate::network_policy::require("extensions")?;
     let policy = load_feed_policy(paths::TRUSTED_FEEDS)?;
     if !force && fresh_enough(&policy) {
@@ -310,7 +319,7 @@ fn refresh_with_policy(force: bool) -> Result<(), String> {
             sources: Vec::new(),
         });
 
-        let (sources, result) = update_sources(&policy);
+        let (sources, result) = update_sources(&policy, log);
         let state = if result.is_err() {
             "failed"
         } else if sources.iter().any(|source| !source.ok) {
@@ -351,8 +360,11 @@ fn fresh_enough(policy: &FeedPolicy) -> bool {
 /// Updates each package source on its own, so one that fails leaves the
 /// others current. The update fails when the distribution feed fails, or
 /// when every source fails.
-fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>) {
-    if let Err(err) = feed_keys::prepare_keyring(&policy.keys) {
+fn update_sources(
+    policy: &FeedPolicy,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> (Vec<SourceUpdate>, Result<(), String>) {
+    if let Err(err) = feed_keys::prepare_keyring(&policy.keys, log) {
         return (Vec::new(), Err(err));
     }
     let base = match opkg_base_config() {
@@ -369,11 +381,11 @@ fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>
             custom_source_key(&path).unwrap_or_default()
         };
         let outcome = if builtin {
-            crate::feed_mirrors::refresh(|| {
+            crate::feed_mirrors::refresh(log, || {
                 // Recheck the selected URL against the image's distribution trust policy.
                 let selected = load_feed_policy(paths::TRUSTED_FEEDS)
                     .map_err(|err| FetchError::new(Failure::Rejected, err))?;
-                update_source_lists(&base, &path)?;
+                update_source_lists(&base, &path, log)?;
                 relax_opkg_list_permissions();
                 if !selected.keys.is_empty() {
                     record_index_refresh(Path::new(paths::OPKG_LISTS), &selected.package_lists)
@@ -384,7 +396,7 @@ fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>
                 })
             })
         } else {
-            update_source_lists(&base, &path).map(|()| {
+            update_source_lists(&base, &path, log).map(|()| {
                 relax_opkg_list_permissions();
                 String::new()
             })
@@ -473,7 +485,11 @@ fn opkg_base_config_at(directory: &Path) -> Result<String, String> {
 }
 
 /// Updates the lists of one source file, leaving every other list as it is.
-fn update_source_lists(base: &str, source: &Path) -> Result<(), FetchError> {
+fn update_source_lists(
+    base: &str,
+    source: &Path,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), FetchError> {
     let failed = |detail: String| FetchError::new(Failure::Failed, detail);
     let text = fs::read_to_string(source)
         .map_err(|e| failed(format!("read {}: {e}", source.display())))?;
@@ -486,7 +502,7 @@ fn update_source_lists(base: &str, source: &Path) -> Result<(), FetchError> {
         .map_err(|e| failed(format!("prepare {}: {e}", directory.display())))?;
     let config = directory.join(&name);
     sys::atomic_write(&config, format!("{base}\n{text}").as_bytes(), 0o600).map_err(failed)?;
-    let result = sys::opkg_update_with(&config);
+    let result = sys::opkg_update_with(&config, log);
     let _ = fs::remove_file(&config);
     result.map_err(|error| crate::feed_mirrors::update_failure(&error))
 }

@@ -219,30 +219,25 @@ fn apply_command_method(
                     .and_then(|value| value.get("refresh"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                // A failed update still lists what the device has; the page
-                // reads each source's result from `feed_update`.
-                let mut refresh_error = None;
-                if refresh
-                    && crate::feed::list_feed_sources()?.iter().any(|source| {
-                        source.enabled
-                            && source.feeds_text.lines().any(|line| {
-                                matches!(line.split_whitespace().next(), Some("src" | "src/gz"))
-                            })
-                    })
-                {
-                    refresh_error = crate::feed::refresh().err();
-                }
                 // Current pages load icons by URL; older ones expect them inline.
                 let icon_urls = request
                     .as_ref()
                     .and_then(|value| value.get("icon_urls"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut list = marketplace_list_packages(icon_urls)?;
-                if let (Some(error), Some(object)) = (refresh_error, list.as_object_mut()) {
-                    object.insert("refresh_error".into(), json!(error));
+                if let Some(id) = request
+                    .as_ref()
+                    .and_then(|value| value.get("load_id"))
+                    .and_then(Value::as_str)
+                {
+                    return crate::catalog_load::poll(id);
                 }
-                return Ok(list);
+                if request.as_ref().and_then(|value| value.get("watch")) == Some(&Value::Bool(true)) {
+                    return crate::catalog_load::start(move |log| {
+                        marketplace_list_packages(icon_urls, refresh, Some(log))
+                    });
+                }
+                return marketplace_list_packages(icon_urls, refresh, None);
             }
             "list_sources" => {
                 return Ok(marketplace_list_sources()?);
@@ -494,7 +489,25 @@ struct MarketplaceDiskCache {
     packages: Value,
 }
 
-fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
+fn marketplace_list_packages(
+    icon_urls: bool,
+    refresh: bool,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Value, String> {
+    // A failed update still lists what the device has; the page reads each
+    // source's result from `feed_update`.
+    let refresh_error = if refresh
+        && crate::feed::list_feed_sources()?.iter().any(|source| {
+            source.enabled
+                && source.feeds_text.lines().any(|line| {
+                    matches!(line.split_whitespace().next(), Some("src" | "src/gz"))
+                })
+        })
+    {
+        crate::feed::refresh_with_policy(true, log).err()
+    } else {
+        None
+    };
     let icons = Path::new(paths::MARKETPLACE_ICONS);
     let mut result = if let Ok(fingerprint) = marketplace_fingerprint() {
         if let Some(cached) = read_marketplace_cache(&fingerprint)
@@ -502,12 +515,12 @@ fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
         {
             cached
         } else {
-            let built = build_marketplace_list_packages(icons)?;
+            let built = build_marketplace_list_packages(icons, log)?;
             let _ = write_marketplace_cache(&fingerprint, &built);
             built
         }
     } else {
-        build_marketplace_list_packages(icons)?
+        build_marketplace_list_packages(icons, log)?
     };
     if !icon_urls {
         inline_marketplace_icons(icons, &mut result);
@@ -515,6 +528,9 @@ fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
     if let Some(object) = result.as_object_mut() {
         object.insert("storage".into(), marketplace_storage());
         object.insert("feed_update".into(), crate::feed::update_status());
+        if let Some(error) = refresh_error {
+            object.insert("refresh_error".into(), json!(error));
+        }
     }
     Ok(result)
 }
@@ -583,11 +599,14 @@ fn inline_marketplace_icons(icons: &Path, list: &mut Value) {
     }
 }
 
-fn build_marketplace_list_packages(icons: &Path) -> Result<Value, String> {
+fn build_marketplace_list_packages(
+    icons: &Path,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Value, String> {
     use crate::manifest::{installed_versions, load_installed, PageIcon};
     use std::collections::BTreeSet;
 
-    let available = crate::feed::available_extensions();
+    let available = crate::feed::available_extensions_logged(log);
     let mut seen = BTreeSet::new();
     let mut packages = Vec::new();
 

@@ -1,4 +1,5 @@
 mod catalog;
+mod catalog_load;
 mod cli;
 mod contributions;
 mod control;

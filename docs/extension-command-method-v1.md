@@ -41,6 +41,16 @@ must be between 1 and 30 seconds.
 Failed captured commands return the sandbox's diagnostic through D-Bus and the
 CLI, including command stderr, rather than only an `ExecCapture` errno.
 
+## Marketplace catalog progress
+
+For the built-in `opkg-admin` method `list_packages`, callers can send
+`{"watch":true,"refresh":true}` to start an index refresh and catalog read, or
+omit `refresh` for the usual cached read. When the host returns `load_id`,
+poll the same method with `{"load_id":"…"}`. Polls include the latest
+`command_log`. The final response contains the catalog or `load_error` and
+consumes the request ID. A host that returns the catalog immediately has
+already completed the request.
+
 ## Installation progress
 
 The privileged marketplace `install_progress` response includes `log` (UTF-8
