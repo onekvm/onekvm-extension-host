@@ -106,6 +106,36 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn is_data_only(&self) -> bool {
+        self.kind == "service"
+            && self.entrypoint.is_empty()
+            && !self.contributions.is_empty()
+            && self.contributions.iter().all(|item| item.method.is_empty())
+            && self.methods.is_empty()
+            && self.controller.is_none()
+            && self.runtime_image.is_none()
+            && self.runtime_identity.is_none()
+            && self.socket_activation.is_none()
+            && self.services.is_empty()
+            && self.kernel_modules.is_empty()
+            && self.permissions.is_empty()
+            && self.capabilities.is_empty()
+            && self.lifecycle.enable.is_empty()
+            && self.lifecycle.disable.is_empty()
+            && self.healthcheck.type_name.is_empty()
+            && self.settings_reload.is_empty()
+            && self.settings_output.is_none()
+            && self.directories.is_empty()
+            && self.routes.is_empty()
+            && self.video.is_none()
+            && self.auth_provider.is_none()
+            && self.page.is_none()
+            && self.toolbar.is_none()
+            && self.shell.is_none()
+            && self.console.is_none()
+            && self.toolbox.is_none()
+    }
+
     pub fn is_environment(&self) -> bool {
         self.kind == "environment"
     }
@@ -814,8 +844,10 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
     if !value.entrypoint.is_empty() && !paths::safe_relative(&value.entrypoint) {
         return Err(format!("unsafe entrypoint {:?}", value.entrypoint));
     }
-    if value.entrypoint.is_empty() && !value.methods.has_commands() && !value.is_environment() {
-        return Err("entrypoint is required unless methods declare commands".into());
+    if value.entrypoint.is_empty() && !value.methods.has_commands()
+        && !value.is_environment() && !value.is_data_only()
+    {
+        return Err("entrypoint is required unless the extension is data-only or declares commands".into());
     }
     if value.api_version == 2 {
         if value.name.trim().is_empty() {

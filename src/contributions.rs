@@ -89,6 +89,11 @@ fn core_points() -> Vec<ExtensionPoint> {
 
 fn registry(exclude_provider: Option<&str>) -> Result<Registry, String> {
     let mut points = BTreeMap::new();
+    add_points(&mut points, "core", &[ExtensionPoint {
+        id: "keyboard.layout".into(),
+        version: 1,
+        aliases: Vec::new(),
+    }])?;
     let mut sources = Vec::new();
     add_points(&mut points, CORE_PROVIDER, &core_points())?;
     for system in load_system_plugins()?.into_values() {

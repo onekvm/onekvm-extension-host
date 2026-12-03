@@ -162,6 +162,13 @@ pub fn apply(
         cleanup_disabled_controller(id)?;
         return Ok(Value::Null);
     }
+    if extension.manifest.is_data_only() {
+        if state.enabled {
+            prepare_enabled_extension(&extension)?;
+        }
+        cleanup_disabled_controller(id)?;
+        return Ok(Value::Null);
+    }
     if !state.enabled
         && event == "reconcile"
         && crate::runtime_identity::is_managed(&extension.manifest)
