@@ -125,8 +125,6 @@ reason to stderr and exits with a non-zero status. The channel
 keeps its own parameters, such as tokens, recipients and level filters, in its
 extension settings. The payload is documented in Core's `docs/notifications.md`.
 
-Core provides `keyboard.layout` version 1 for
-[keyboard layout data](../../onekvm-core/docs/keyboard-layouts-v1.md).
 A service with only static contributions may leave its entrypoint empty and
 omit process limits and health checks. It is discoverable while enabled and
 does not start a service unit.
