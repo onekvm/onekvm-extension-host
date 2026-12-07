@@ -35,6 +35,9 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "libstdc++6",
     "libsystemd0",
     "musl",
+    "onekvm-ddns-go-storage-transaction",
+    "onekvm-extension-storage-runtime-write",
+    "onekvm-extension-storage-transaction-write",
     "netbird",
     "newt",
     "npc",
@@ -42,6 +45,9 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "onekvm-ui",
     "onekvm-extension-host",
     crate::runtime_identity::PACKAGE_CAPABILITY,
+    crate::storage::PACKAGE_CAPABILITY,
+    crate::storage_client::PACKAGE_CAPABILITY,
+    crate::manifest::GRACEFUL_STOP_PACKAGE,
     "onekvm-extension-runtime-image",
     "onekvm-extension-npu-runtime",
     "onekvm-plugin-manager",
@@ -150,6 +156,36 @@ pub fn inspect_ipk(
         })
     {
         return Err("dedicated runtime account requires the onekvm-extension-dedicated-account dependency".into());
+    }
+    if manifest.permissions.iter().any(|permission| permission == crate::manifest::CONTINUOUS_WRITE)
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::storage::PACKAGE_CAPABILITY && dep.compare.is_empty()
+        })
+    {
+        return Err(format!(
+            "{} requires the {} package dependency",
+            crate::manifest::CONTINUOUS_WRITE,
+            crate::storage::PACKAGE_CAPABILITY
+        ));
+    }
+    if manifest.transaction_write()
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::storage_client::PACKAGE_CAPABILITY && dep.compare.is_empty()
+        })
+    {
+        return Err(format!(
+            "{} requires the {} package dependency",
+            crate::manifest::TRANSACTION_WRITE,
+            crate::storage_client::PACKAGE_CAPABILITY
+        ));
+    }
+    if manifest.stop_timeout_seconds.is_some()
+        && !dependencies.iter().any(|dep| {
+            dep.name == crate::manifest::GRACEFUL_STOP_PACKAGE && dep.compare.is_empty()
+        })
+    {
+        return Err(format!("stop_timeout_seconds requires the {} package dependency",
+                          crate::manifest::GRACEFUL_STOP_PACKAGE));
     }
     let preview = extract_preview_icon(
         data.reader(&mut file).map_err(|e| e.to_string())?,
@@ -925,7 +961,10 @@ mod tests {
 
     #[test]
     fn accepts_extension_companion_program_packages() {
-        let deps = parse_package_dependencies("ddns-go, frpc, cloudflared").unwrap();
+        let deps = parse_package_dependencies(
+            "ddns-go (>= 6.17.7), frpc, cloudflared, onekvm-ddns-go-storage-transaction, onekvm-extension-storage-transaction-write",
+        )
+        .unwrap();
         validate_package_dependencies(&deps, None).unwrap();
     }
 

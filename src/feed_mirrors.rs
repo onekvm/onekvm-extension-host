@@ -79,13 +79,16 @@ impl std::fmt::Display for FetchError {
 
 /// Updates the distribution feed lists from the default server, or from the
 /// fastest mirror that works. Returns the server used.
-pub fn refresh(update: impl FnMut() -> Result<(), FetchError>) -> Result<String, FetchError> {
+pub fn refresh(
+    log: Option<&crate::catalog_load::CommandLog>,
+    update: impl FnMut() -> Result<(), FetchError>,
+) -> Result<String, FetchError> {
     refresh_at(
         Path::new(paths::FEED_CONFIG),
         Path::new(paths::FEED_DEFAULT),
         Path::new(paths::FEED_PROFILES),
         Path::new(paths::FEED_MIRRORS),
-        probe,
+        |url| probe_with_log(url, log),
         update,
     )
 }
@@ -183,6 +186,13 @@ fn last_http_status(output: &str) -> Option<u16> {
 }
 
 fn probe(url: &str) -> Result<Duration, Failure> {
+    probe_with_log(url, None)
+}
+
+fn probe_with_log(
+    url: &str,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Duration, Failure> {
     let started = Instant::now();
     let done = sys::run_captured(
         "/usr/bin/wget",
@@ -196,6 +206,7 @@ fn probe(url: &str) -> Result<Duration, Failure> {
             url.into(),
         ],
         Duration::from_secs(4),
+        log,
     )
     .map_err(|_| Failure::Failed)?;
     if done.code == Some(0) {

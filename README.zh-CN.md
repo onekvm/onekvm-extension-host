@@ -17,6 +17,10 @@
 二进制的符号链接）。Core 调用 `/usr/bin/onekvm-extension-host`。滚动升级
 期间仍提供 `onekvm-extension-manager`。
 
+运行 `kvmfs` 查看用户数据分区的策略、实际挂载状态和获准持续写入且已启用的插件。
+`kvmfs auto` 切换到按需写入，`kvmfs rw` 切换到持续可写。
+`kvmfs holders` 可单独列出获准持续写入且已启用的插件。
+
 ## 插件市场大小
 
 下载大小按当前设备的架构优先级，递归统计插件的 `Pre-Depends`、`Depends` 和
@@ -117,7 +121,7 @@ manifest 中的 `kernel_modules` 由具备权限的 D-Bus 宿主在启用和恢�
 
 ## 许可证
 
-MIT，详见 [LICENSE](LICENSE)。
+GPL-3.0-only，详见 [LICENSE](LICENSE)。
 
 插件升级事务、失败恢复、通用贡献项通知与实机验收见
 [扩展生命周期](docs/extension-lifecycle.md)。

@@ -125,6 +125,10 @@ reason to stderr and exits with a non-zero status. The channel
 keeps its own parameters, such as tokens, recipients and level filters, in its
 extension settings. The payload is documented in Core's `docs/notifications.md`.
 
+A service with only static contributions may leave its entrypoint empty and
+omit process limits and health checks. It is discoverable while enabled and
+does not start a service unit.
+
 The generic change token and transactional installation/removal semantics are
 documented in [extension-lifecycle.md](extension-lifecycle.md). Pending upgrade
 contributions are withheld until the transaction commits. Consumers must retire

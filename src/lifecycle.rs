@@ -244,23 +244,50 @@ pub fn enable_unlocked(id: &str) -> Result<(), String> {
     let result = if was_enabled {
         crate::dbus_client::reconcile(id, state.revision)
     } else {
-        crate::dbus_client::enable(id, state.revision)
+        start_enabling(id, &extension.manifest, state.revision)
     };
     if let Err(error) = result {
         if !was_enabled {
-            let stop = host::stop_extension_runtime(id);
-            let mut restored = original;
-            restored.revision = state.revision.saturating_add(1);
-            write_state(id, &restored)?;
-            if let Err(stop_error) = stop {
-                return Err(format!(
-                    "{error}; cleanup after failed enable: {stop_error}"
-                ));
-            }
+            return Err(rollback_enable(id, &extension.manifest, original, state.revision, error));
         }
         return Err(error);
     }
     crate::contributions::changed()
+}
+
+fn start_enabling(id: &str, manifest: &Manifest, revision: u64) -> Result<(), String> {
+    crate::dbus_client::enable(id, revision)?;
+    if manifest.continuous_write() {
+        check_started(id)?;
+    }
+    Ok(())
+}
+
+fn rollback_enable(
+    id: &str,
+    manifest: &Manifest,
+    mut previous: PluginState,
+    revision: u64,
+    error: String,
+) -> String {
+    let cleanup = host::stop_extension_runtime(id).and_then(|()| {
+        if manifest.continuous_write() {
+            host::stop_declared_service_units(manifest, false)?;
+        }
+        Ok(())
+    });
+    if let Err(cleanup) = &cleanup {
+        // Keep continuous write access if a service may still be running.
+        if manifest.continuous_write() {
+            return format!("{error}; cleanup after failed enable: {cleanup}");
+        }
+    }
+    previous.revision = revision.saturating_add(1);
+    match (write_state(id, &previous), cleanup) {
+        (Err(rollback), _) => format!("{error}; restore state after failed enable: {rollback}"),
+        (Ok(()), Err(cleanup)) => format!("{error}; cleanup after failed enable: {cleanup}"),
+        (Ok(()), Ok(())) => error,
+    }
 }
 
 pub fn disable_unlocked(id: &str) -> Result<(), String> {
@@ -275,6 +302,15 @@ pub fn disable_unlocked(id: &str) -> Result<(), String> {
         }
         return result;
     }
+    let extension = load_installed(id, &state.active_version)?;
+    if extension.manifest.continuous_write() {
+        // Keep the durable holder until the daemon and any separate units
+        // have stopped, even if the manager client is interrupted.
+        stop_enabled(id, &extension.manifest, state.revision)?;
+        state.enabled = false;
+        state.revision += 1;
+        return write_state(id, &state);
+    }
     state.enabled = false;
     state.revision += 1;
     write_state(id, &state)?;
@@ -286,6 +322,11 @@ pub fn disable_unlocked(id: &str) -> Result<(), String> {
         return Err(error);
     }
     crate::contributions::changed()
+}
+
+fn stop_enabled(id: &str, manifest: &Manifest, revision: u64) -> Result<(), String> {
+    crate::dbus_client::disable_plugin(id, revision)?;
+    host::stop_declared_service_units(manifest, false)
 }
 
 pub fn start(id: &str) -> Result<(), String> {
@@ -446,6 +487,7 @@ fn configure_request(id: &str, request: ConfigureRequest) -> Result<(), String> 
     }
     sys::with_lock(|| {
         let mut state = read_state(id)?;
+        let previous_state = state.clone();
         let extension = load_installed(id, &state.active_version)?;
         if extension.manifest.is_environment() && request.enabled == Some(true) {
             return Err(format!(
@@ -520,37 +562,50 @@ fn configure_request(id: &str, request: ConfigureRequest) -> Result<(), String> 
         if enabled_changed || !changed_keys.is_empty() {
             state.revision += 1;
         }
+        let continuous_write = extension.manifest.continuous_write();
+        let stopped_before_commit = continuous_write && enabled_changed && !state.enabled;
+        if stopped_before_commit {
+            stop_enabled(id, &extension.manifest, previous_state.revision)?;
+        }
         write_state(id, &state)?;
-        if environment_normalized {
-            crate::dbus_client::disable(id, state.revision)?;
-        }
-        if !changed_keys.is_empty() {
-            if extension.manifest.controller.is_some() {
-                let settings = serde_json::to_string(&Value::Object(
-                    state.settings.clone().into_iter().collect(),
-                ))
-                .map_err(|e| e.to_string())?;
-                crate::dbus_client::apply_config(id, state.revision, &settings, &changed_keys)?;
-            } else if extension.manifest.settings_reload == "watch" {
-                let settings = settings::settings_for_state(&extension, &state)?;
-                if crate::runtime_identity::is_managed(&extension.manifest) {
-                    crate::dbus_client::apply_config(id, state.revision, "{}", &changed_keys)?;
-                } else {
-                    settings::write_runtime_settings(id, &settings)?;
+        let apply = || {
+            if environment_normalized {
+                crate::dbus_client::disable(id, state.revision)?;
+            }
+            if !changed_keys.is_empty() {
+                if extension.manifest.controller.is_some() {
+                    let settings = serde_json::to_string(&Value::Object(
+                        state.settings.clone().into_iter().collect(),
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    crate::dbus_client::apply_config(id, state.revision, &settings, &changed_keys)?;
+                } else if extension.manifest.settings_reload == "watch" {
+                    let settings = settings::settings_for_state(&extension, &state)?;
+                    if crate::runtime_identity::is_managed(&extension.manifest) {
+                        crate::dbus_client::apply_config(id, state.revision, "{}", &changed_keys)?;
+                    } else {
+                        settings::write_runtime_settings(id, &settings)?;
+                    }
+                } else if state.enabled {
+                    crate::dbus_client::disable(id, state.revision)?;
+                    crate::dbus_client::reconcile(id, state.revision)?;
                 }
-            } else if state.enabled {
-                crate::dbus_client::disable(id, state.revision)?;
-                crate::dbus_client::reconcile(id, state.revision)?;
             }
-        }
-        if enabled_changed {
-            if state.enabled {
-                crate::dbus_client::enable(id, state.revision)?;
-            } else {
-                crate::dbus_client::disable(id, state.revision)?;
+            if enabled_changed {
+                if state.enabled {
+                    start_enabling(id, &extension.manifest, state.revision)?;
+                } else if !stopped_before_commit {
+                    crate::dbus_client::disable(id, state.revision)?;
+                }
             }
+            Ok(())
+        };
+        match apply() {
+            Err(error) if continuous_write && enabled_changed && state.enabled => {
+                Err(rollback_enable(id, &extension.manifest, previous_state, state.revision, error))
+            }
+            result => result,
         }
-        Ok(())
     })
 }
 

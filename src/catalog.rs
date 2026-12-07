@@ -195,7 +195,7 @@ const CATALOG_RUNTIME_TTL: Duration = Duration::from_secs(2);
 
 pub fn catalog() -> Result<Vec<CatalogSummary>, String> {
     if let Ok(fingerprint) = catalog_fingerprint() {
-        if let Some(entries) = read_cache(Path::new(paths::CATALOG_CACHE), &fingerprint) {
+        if let Some(entries) = read_cache(&paths::cache_path(paths::CATALOG_CACHE), &fingerprint) {
             return Ok(entries);
         }
         let entries = build_catalog()?;
@@ -813,7 +813,7 @@ fn write_cache(fingerprint: &str, entries: &[CatalogSummary]) -> Result<(), Stri
     .map_err(|e| e.to_string())?;
     let mut payload = payload;
     payload.push(b'\n');
-    crate::sys::atomic_write(Path::new(paths::CATALOG_CACHE), &payload, 0o600)
+    crate::sys::atomic_write(&paths::cache_path(paths::CATALOG_CACHE), &payload, 0o600)
 }
 
 #[cfg(test)]

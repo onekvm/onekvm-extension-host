@@ -9,6 +9,10 @@ extension manager CLI: no arguments start `org.onekvm.ExtensionHost1`, while
 `/usr/bin/onekvm-extension-host`. `onekvm-extension-manager` remains as a
 compatibility symlink.
 
+Run `kvmfs` to see the userdata policy, mount mode and enabled plugins holding
+continuous write access. Use `kvmfs auto` for on-demand writes or `kvmfs rw` to keep
+userdata writable. `kvmfs holders` lists these plugins.
+
 Environment packages (`kind: environment`) are ready after installation. They
 have no enable switch or resident service. Their declared kernel modules are
 dependencies, not a preload list: Network settings loads only the modules needed
@@ -192,7 +196,7 @@ No extension code needs permission to create systemd units.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+GPL-3.0-only. See [LICENSE](LICENSE).
 
 Lifecycle transaction, recovery, generic contribution notifications and device
 acceptance are described in [extension-lifecycle.md](docs/extension-lifecycle.md).

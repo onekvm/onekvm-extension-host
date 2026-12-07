@@ -1,7 +1,9 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -36,36 +38,72 @@ pub fn apply_opkg_download_limits(command: &mut Command) {
 /// A child with the system proxy, and for opkg the download time limits.
 fn child_command(program: &str) -> Result<Command, String> {
     let mut command = Command::new(program);
-    crate::proxy::apply(&mut command)?;
-    if program == paths::OPKG {
-        apply_opkg_download_limits(&mut command);
-    }
+    configure_child(&mut command, program)?;
     Ok(command)
 }
 
-pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
-    if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn configure_child(command: &mut Command, program: &str) -> Result<(), String> {
+    crate::proxy::apply(command)?;
+    if program == paths::OPKG {
+        apply_opkg_download_limits(command);
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .open(paths::LOCK_PATH)
-        .map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("lock extension manager".into());
-    }
-    let result = fn_();
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    result
+    Ok(())
 }
+
+pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
+    with_write_lock(0, fn_)
+}
+
+/// The error [`try_with_lock`] returns while another process holds the lock.
+pub const BUSY: &str = "extension manager busy";
 
 /// Run a manager operation only when the global manager lock is immediately
 /// available. Feed refreshes use this path so a slow network operation cannot
 /// make every other extension request wait behind the flock indefinitely.
 pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, String> {
+    with_write_lock(libc::LOCK_NB, fn_)
+}
+
+fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let manager = manager_lock(options)?;
+    let write = crate::storage::begin_write()?;
+    run_with_write_lock(manager, write, f)
+}
+
+/// Defer persistent startup maintenance when the administrator selected read-only.
+pub fn try_with_startup_write_lock(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let manager = manager_lock(libc::LOCK_NB)?;
+    let Some(write) = crate::storage::begin_write_unless_read_only()? else {
+        return Ok(());
+    };
+    run_with_write_lock(manager, write, f)
+}
+
+fn run_with_write_lock<T>(
+    manager: File,
+    mut write: crate::storage::WriteLease,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let result = f();
+    drop(manager);
+    match (result, write.finish()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(err)) => Err(err),
+        (Err(error), Err(err)) => Err(format!("{error}; userdata: {err}")),
+    }
+}
+
+pub fn with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _manager = manager_lock(0)?;
+    f()
+}
+
+pub fn try_with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _manager = manager_lock(libc::LOCK_NB)?;
+    f()
+}
+
+fn manager_lock(options: i32) -> Result<File, String> {
     if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -76,20 +114,18 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
         .mode(0o600)
         .open(paths::LOCK_PATH)
         .map_err(|e| e.to_string())?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | options) };
     if result != 0 {
         let error = io::Error::last_os_error();
         if error
             .raw_os_error()
             .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
         {
-            return Err("extension manager busy".into());
+            return Err(BUSY.into());
         }
         return Err(format!("lock extension manager: {error}"));
     }
-    let result = fn_();
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    result
+    Ok(file)
 }
 
 pub fn runtime_ids() -> Result<(u32, u32), String> {
@@ -204,54 +240,83 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Run a command in its own process group and terminate the whole group when
-/// the deadline expires. opkg launches wget/openssl children, so killing only
-/// the direct child would leave the network operation behind.
-pub fn run_with_timeout(command: &str, args: &[String], timeout: Duration) -> Result<(), String> {
-    let mut child = child_command(command)?;
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        child.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+// Drain both output streams through the same socket to preserve their order.
+struct CapturedOutput<'a> {
+    socket: UnixStream,
+    output: Vec<u8>,
+    line: Vec<u8>,
+    log: Option<&'a crate::catalog_load::CommandLog>,
+}
+
+impl<'a> CapturedOutput<'a> {
+    fn attach(
+        command: &mut Command,
+        log: Option<&'a crate::catalog_load::CommandLog>,
+    ) -> io::Result<Self> {
+        let (socket, writer) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        command
+            .stdout(OwnedFd::from(writer.try_clone()?))
+            .stderr(OwnedFd::from(writer));
+        Ok(Self {
+            socket,
+            output: Vec::new(),
+            line: Vec::new(),
+            log,
+        })
     }
-    let mut child = child
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("{command}: {e}"))?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait().map_err(|e| format!("{command}: {e}"))? {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => {
-                return Err(format!(
-                    "{command} failed with {}",
-                    status.code().unwrap_or(-1)
-                ));
-            }
-            None if std::time::Instant::now() >= deadline => {
-                let pid = child.id() as libc::pid_t;
-                if pid > 0 {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
+
+    fn drain(&mut self, finished: bool) -> io::Result<()> {
+        let mut buf = [0; 4096];
+        let start = self.output.len();
+        // Bound each pass so a busy or inherited pipe cannot delay the deadline.
+        while self.output.len() - start < 256 * 1024 {
+            match self.socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.output.extend_from_slice(&buf[..n]);
+                    if self.log.is_some() {
+                        for &b in &buf[..n] {
+                            if matches!(b, b'\n' | b'\r') {
+                                self.flush();
+                            } else if self.line.len() < 8192 {
+                                self.line.push(b);
+                            }
+                        }
                     }
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{command} timed out after {} seconds",
-                    timeout.as_secs()
-                ));
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
         }
+        if finished {
+            self.flush();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        if let Some(log) = self.log {
+            if !self.line.is_empty() {
+                log.line(&String::from_utf8_lossy(&self.line));
+                self.line.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn run_with_timeout(
+    command: &str,
+    args: &[String],
+    timeout: Duration,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), String> {
+    match run_captured(command, args, timeout, log)?.code {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("{command} failed with {code}")),
+        None => Err(format!("{command} timed out after {} seconds", timeout.as_secs())),
     }
 }
 
@@ -264,7 +329,12 @@ pub fn quiet(command: &str, args: &[&str]) -> bool {
 }
 
 pub fn output(command: &str, args: &[String]) -> Result<Vec<u8>, String> {
-    let mut child = child_command(command)?;
+    command_output(Command::new(command), args)
+}
+
+pub(crate) fn command_output(mut child: Command, args: &[String]) -> Result<Vec<u8>, String> {
+    let command = child.get_program().to_string_lossy().into_owned();
+    configure_child(&mut child, &command)?;
     let result = child
         .args(args)
         .output()
@@ -275,10 +345,10 @@ pub fn output(command: &str, args: &[String]) -> Result<Vec<u8>, String> {
         let stderr = String::from_utf8_lossy(&result.stderr);
         Err(format!(
             "{}: {}",
-            Path::new(command)
+            Path::new(&command)
                 .file_name()
                 .and_then(|value| value.to_str())
-                .unwrap_or(command),
+                .unwrap_or(&command),
             stderr.trim()
         ))
     }
@@ -293,7 +363,7 @@ pub fn opkg(args: &[&str]) -> Result<(), String> {
 }
 
 /// Updates the package lists named in one opkg configuration file.
-pub fn opkg_update_with(config: &Path) -> Result<(), String> {
+pub fn opkg_update_with(config: &Path, log: Option<&crate::catalog_load::CommandLog>) -> Result<(), String> {
     fs::create_dir_all(paths::OPKG_TMP)
         .map_err(|e| format!("prepare opkg temporary directory: {e}"))?;
     let args = vec![
@@ -303,7 +373,7 @@ pub fn opkg_update_with(config: &Path) -> Result<(), String> {
         paths::OPKG_TMP.to_owned(),
         "update".to_owned(),
     ];
-    let finished = run_captured(paths::OPKG, &args, OPKG_SOURCE_UPDATE_TIMEOUT)?;
+    let finished = run_captured(paths::OPKG, &args, OPKG_SOURCE_UPDATE_TIMEOUT, log)?;
     let detail = error_lines(&finished.output);
     match finished.code {
         Some(0) => Ok(()),
@@ -324,8 +394,12 @@ pub struct Captured {
 
 /// Runs a command in its own process group with a deadline and keeps its
 /// stdout and stderr. Only a failure to start it is an error.
-pub fn run_captured(command: &str, args: &[String], timeout: Duration) -> Result<Captured, String> {
-    use std::io::Read;
+pub fn run_captured(
+    command: &str,
+    args: &[String],
+    timeout: Duration,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Captured, String> {
     use std::process::Stdio;
 
     let mut child = child_command(command)?;
@@ -342,37 +416,22 @@ pub fn run_captured(command: &str, args: &[String], timeout: Duration) -> Result
             Ok(())
         });
     }
-    let mut child = child
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{command}: {e}"))?;
-    let readers: Vec<_> = [
-        child
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = pipe.read_to_end(&mut text);
-            text
-        })
-    })
-    .collect();
+    child.args(args).stdin(Stdio::null());
+    if let Some(log) = log {
+        log.line(&crate::catalog_load::command_line(&child));
+    }
+    let mut capture = CapturedOutput::attach(&mut child, log).map_err(|e| format!("{command}: {e}"))?;
+    let mut child = child.spawn().map_err(|e| format!("{command}: {e}"))?;
     let deadline = std::time::Instant::now() + timeout;
     let code = loop {
         match child.try_wait().map_err(|e| format!("{command}: {e}"))? {
-            Some(status) => break Some(status.code().unwrap_or(-1)),
+            Some(status) => {
+                let _ = capture.drain(true);
+                if let Some(log) = log {
+                    log.line(&status.to_string());
+                }
+                break Some(status.code().unwrap_or(-1));
+            }
             None if std::time::Instant::now() >= deadline => {
                 let pid = child.id() as libc::pid_t;
                 if pid > 0 {
@@ -382,18 +441,21 @@ pub fn run_captured(command: &str, args: &[String], timeout: Duration) -> Result
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = capture.drain(true);
+                if let Some(log) = log {
+                    log.line(&format!("{command} timed out after {} seconds", timeout.as_secs()));
+                }
                 break None;
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = capture.drain(false);
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     };
-    let mut output = Vec::new();
-    for reader in readers {
-        output.extend(reader.join().unwrap_or_default());
-    }
     Ok(Captured {
         code,
-        output: String::from_utf8_lossy(&output).into_owned(),
+        output: String::from_utf8_lossy(&capture.output).into_owned(),
     })
 }
 
@@ -460,6 +522,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), "echo out; echo err >&2; exit 3".into()],
             std::time::Duration::from_secs(5),
+            None,
         )
         .unwrap();
         assert_eq!(done.code, Some(3));
@@ -468,6 +531,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), "echo started; sleep 10".into()],
             std::time::Duration::from_millis(200),
+            None,
         )
         .unwrap();
         assert_eq!(stopped.code, None);
@@ -490,6 +554,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), "sleep 10".into()],
             std::time::Duration::from_millis(50),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("timed out"));

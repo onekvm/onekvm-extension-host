@@ -224,10 +224,12 @@ pub fn redact(manifest: &crate::manifest::Manifest, settings: &Value) -> (Value,
 }
 
 pub fn merge_output(extension: &Installed, settings: &mut Value) -> Result<(), String> {
-    let path = Path::new(paths::APP_DATA_ROOT)
-        .join(&extension.manifest.id)
-        .join(paths::SETTINGS_OUTPUT);
-    let data = match fs::read(&path) {
+    let id = &extension.manifest.id;
+    let output = match extension.manifest.settings_output {
+        Some(crate::manifest::SettingsOutput::Runtime) => read_runtime_output(id),
+        None => fs::read(Path::new(paths::APP_DATA_ROOT).join(id).join(paths::SETTINGS_OUTPUT)),
+    };
+    let data = match output {
         Ok(data) => data,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
@@ -261,6 +263,25 @@ pub fn merge_output(extension: &Installed, settings: &mut Value) -> Result<(), S
     }
     validate_settings(&extension.manifest.settings_schema, settings)
         .map_err(|err| format!("validate extension settings output: {err}"))
+}
+
+fn read_runtime_output(id: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(paths::runtime_settings_output(id))?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a regular file with one link",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take((64 << 10) + 1).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 pub fn service_enabled(settings: &Value) -> bool {

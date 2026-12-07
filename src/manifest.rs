@@ -1,6 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const CONTINUOUS_WRITE: &str = "storage-continuous-write";
+pub const TRANSACTION_WRITE: &str = "storage-transaction-write";
+pub const GRACEFUL_STOP_PACKAGE: &str = "onekvm-extension-graceful-stop";
+pub const MAX_STOP_TIMEOUT: u64 = 25;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -78,10 +83,14 @@ pub struct Manifest {
     #[serde(default)]
     pub lifecycle: LifecycleHooks,
     pub controller: Option<ControllerSpec>,
+    #[serde(default, deserialize_with = "deserialize_stop_timeout", skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Methods::is_empty")]
     pub methods: Methods,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_reload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_output: Option<SettingsOutput>,
     #[serde(default)]
     pub settings_schema: SettingsSchema,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -97,9 +106,60 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn is_data_only(&self) -> bool {
+        self.kind == "service"
+            && self.entrypoint.is_empty()
+            && !self.contributions.is_empty()
+            && self.contributions.iter().all(|item| item.method.is_empty())
+            && self.methods.is_empty()
+            && self.controller.is_none()
+            && self.runtime_image.is_none()
+            && self.runtime_identity.is_none()
+            && self.socket_activation.is_none()
+            && self.services.is_empty()
+            && self.kernel_modules.is_empty()
+            && self.permissions.is_empty()
+            && self.capabilities.is_empty()
+            && self.lifecycle.enable.is_empty()
+            && self.lifecycle.disable.is_empty()
+            && self.healthcheck.type_name.is_empty()
+            && self.settings_reload.is_empty()
+            && self.settings_output.is_none()
+            && self.directories.is_empty()
+            && self.routes.is_empty()
+            && self.video.is_none()
+            && self.auth_provider.is_none()
+            && self.page.is_none()
+            && self.toolbar.is_none()
+            && self.shell.is_none()
+            && self.console.is_none()
+            && self.toolbox.is_none()
+    }
+
     pub fn is_environment(&self) -> bool {
         self.kind == "environment"
     }
+
+    pub fn transaction_write(&self) -> bool {
+        self.permissions.iter().any(|permission| permission == TRANSACTION_WRITE)
+    }
+
+    pub fn continuous_write(&self) -> bool {
+        self.permissions.iter().any(|permission| permission == CONTINUOUS_WRITE)
+    }
+}
+
+fn deserialize_stop_timeout<'de, D>(input: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(input).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsOutput {
+    Runtime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -349,6 +409,8 @@ pub struct MethodSpec {
     pub timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available_when_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_userdata: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
@@ -594,11 +656,14 @@ fn installed_versions_at(apps: &Path, id: &str) -> Result<Vec<String>, String> {
     let mut versions = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            && paths::valid_version(&entry.file_name().to_string_lossy())
-            && entry.path().join("manifest.json").is_file()
-        {
-            versions.push(entry.file_name().to_string_lossy().into_owned());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() && paths::valid_version(&name) {
+            match fs::metadata(entry.path().join("manifest.json")) {
+                Ok(metadata) if metadata.is_file() => versions.push(name),
+                Ok(_) => return Err(format!("invalid manifest path for {id}/{name}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("inspect manifest for {id}/{name}: {e}")),
+            }
         }
     }
     versions.sort();
@@ -719,7 +784,7 @@ pub fn runtime_architecture() -> String {
 }
 
 fn validate_manifest(value: &Manifest) -> Result<(), String> {
-    if value.manifest_version < 0 || value.manifest_version > 1 {
+    if !(0..=2).contains(&value.manifest_version) {
         return Err(format!(
             "unsupported manifest version {}",
             value.manifest_version
@@ -736,6 +801,25 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
             "unsupported plugin API version {}",
             value.api_version
         ));
+    }
+    let storage_permissions = value.permissions.iter()
+        .filter(|permission| matches!(permission.as_str(), CONTINUOUS_WRITE | TRANSACTION_WRITE))
+        .count();
+    if storage_permissions != usize::from(value.manifest_version == 2)
+        || storage_permissions != 0 && value.api_version != 2
+    {
+        return Err("manifest_version 2 and api_version 2 require exactly one storage write permission".into());
+    }
+    if value.settings_output.is_some() && !value.transaction_write() {
+        return Err("runtime settings_output requires storage-transaction-write".into());
+    }
+    if let Some(seconds) = value.stop_timeout_seconds {
+        if value.api_version != 2
+            || value.controller.is_none()
+            || !(1..=MAX_STOP_TIMEOUT).contains(&seconds)
+        {
+            return Err(format!("stop_timeout_seconds requires a v2 controller and a timeout from 1 to {MAX_STOP_TIMEOUT} seconds"));
+        }
     }
     if !value.author.is_empty() && (value.author.trim() != value.author || value.author.len() > 120)
     {
@@ -760,8 +844,10 @@ fn validate_manifest(value: &Manifest) -> Result<(), String> {
     if !value.entrypoint.is_empty() && !paths::safe_relative(&value.entrypoint) {
         return Err(format!("unsafe entrypoint {:?}", value.entrypoint));
     }
-    if value.entrypoint.is_empty() && !value.methods.has_commands() && !value.is_environment() {
-        return Err("entrypoint is required unless methods declare commands".into());
+    if value.entrypoint.is_empty() && !value.methods.has_commands()
+        && !value.is_environment() && !value.is_data_only()
+    {
+        return Err("entrypoint is required unless the extension is data-only or declares commands".into());
     }
     if value.api_version == 2 {
         if value.name.trim().is_empty() {
@@ -1137,6 +1223,11 @@ fn validate_methods(value: &Manifest) -> Result<(), String> {
     for method in value.methods.values() {
         if !paths::valid_method_name(&method.name) {
             return Err(format!("invalid public method name {:?}", method.name));
+        }
+        if method.writes_userdata
+            && value.permissions.iter().any(|item| item == "opkg-admin")
+        {
+            return Err(format!("method {:?} cannot use writes_userdata with opkg-admin", method.name));
         }
         if method.command.is_empty() {
             if value.controller.is_none() {

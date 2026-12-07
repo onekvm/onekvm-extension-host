@@ -1,0 +1,44 @@
+[Unit]
+Description=OneKVM extension package job %i
+# Core writes /run/onekvm/extension-jobs/%i.json, starts this unit and reads
+# %i.result. Installs, removals, feed refreshes and update preparation run
+# here instead of in Core's sandbox and cgroup. The unit is not bound to
+# onekvm.service, so a job finishes when Core restarts or a browser leaves.
+ConditionPathExists=/run/onekvm/extension-jobs/%i.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/onekvm-extension-host job-run %i
+# update-arm archives extension data for up to 30 minutes.
+TimeoutStartSec=45min
+Slice=system-onekvm.slice
+StandardOutput=journal
+StandardError=journal
+# The same sandbox as onekvm-extension-host.service.
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Core stages uploaded packages in /var/tmp/onekvm/extension-uploads.
+BindPaths=/var/tmp/onekvm
+PrivateDevices=no
+DevicePolicy=closed
+ProtectSystem=strict
+ProtectHome=yes
+# Packages with kernel modules run depmod; their extension units load them.
+ProtectKernelModules=no
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+# opkg installs signed packages and runtime dependencies, which ship files in
+# /etc, /usr and /var. A read-only directory only makes opkg warn and skip
+# those files, and the install still reports success.
+ReadWritePaths=/etc /usr /var /data /run/onekvm /run/systemd/system
+# /etc/onekvm may link to persistent storage outside these paths. systemd
+# drops a ReadWritePaths= entry below the writable /etc without following the
+# link, so bind it to keep the target writable.
+BindPaths=/etc/onekvm

@@ -1,0 +1,9 @@
+[Unit]
+Description=OneKVM userdata write lease for %I
+After=onekvm-persistence.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/onekvm-extension-host storage-with-write /bin/sh -ec '/usr/bin/systemd-notify --ready; exec sleep infinity'

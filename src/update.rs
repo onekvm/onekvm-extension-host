@@ -1726,7 +1726,7 @@ fn boot() -> Result<Value, String> {
                 .values()
                 .map(|p| root().join(&p.file).to_string_lossy().into_owned()),
         );
-        sys::output(paths::OPKG, &args)?;
+        sys::command_output(crate::install::managed_opkg_command(), &args)?;
     }
     for plugin in &plan.plugins {
         let name = format!("onekvm-extension-{}", plugin.id);

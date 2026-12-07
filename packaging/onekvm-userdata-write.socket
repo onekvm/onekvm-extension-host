@@ -1,0 +1,10 @@
+[Unit]
+Description=OneKVM userdata write service socket
+
+[Socket]
+ListenStream=/run/onekvm/userdata-write.sock
+Accept=yes
+SocketMode=0600
+
+[Install]
+WantedBy=onekvm.target

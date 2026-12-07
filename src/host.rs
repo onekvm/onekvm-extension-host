@@ -82,13 +82,21 @@ pub fn apply(
     if !paths::valid_id(id) {
         return Err(format!("invalid extension id {id:?}"));
     }
-    let state = read_state(id)?;
+    let mut state = read_state(id)?;
     if revision != 0 && revision != state.revision {
         return Err(format!(
             "stale extension revision {revision}; current revision is {}",
             state.revision
         ));
     }
+    let event = if event == "disable_plugin" {
+        // Treat the controller as disabled while the persisted holder stays
+        // enabled until the manager confirms the runtime has stopped.
+        state.enabled = false;
+        "disable"
+    } else {
+        event
+    };
     if method.is_empty()
         && event == "disable"
         && crate::manifest::load_installed_optional(id, &state.active_version)?.is_none()
@@ -98,12 +106,6 @@ pub fn apply(
     }
     let extension = load_installed(id, &state.active_version)?;
     if !method.is_empty() {
-        if (extension.manifest.runtime_image.is_some()
-            || crate::runtime_identity::is_managed(&extension.manifest))
-            && crate::transaction::pending(id)
-        {
-            return Err(format!("extension {id} is changing versions"));
-        }
         let spec = extension
             .manifest
             .methods
@@ -115,10 +117,55 @@ pub fn apply(
             ));
         }
         if !spec.command.is_empty() {
+            // Installed releases before the method field used the same
+            // command contract. The request body cannot select this policy.
+            let legacy_edid_write = id == "edid-editor"
+                && matches!(method, "save" | "delete")
+                && spec.command == ["bin/onekvm-extension-edid-editor", method];
+            if (spec.writes_userdata || legacy_edid_write)
+                && !extension.manifest.permissions.iter().any(|permission| permission == "opkg-admin")
+            {
+                return sys::try_with_lock(|| {
+                    crate::transaction::recover_all(false)?;
+                    let current = read_state(id)?;
+                    if state.revision != current.revision || state.active_version != current.active_version {
+                        return Err(format!("extension {id} changed before invoking {method}"));
+                    }
+                    let result = apply_command_method(&extension, &state, spec, request);
+                    match (result, crate::storage::sync_method_write()) {
+                        (result, Ok(())) => result,
+                        (Ok(_), Err(error)) => Err(error),
+                        (Err(method), Err(sync)) => Err(format!("{method}; userdata: {sync}")),
+                    }
+                });
+            }
+            if crate::transaction::pending(id) {
+                return Err(format!("extension {id} is changing versions"));
+            }
             return apply_command_method(&extension, &state, spec, request);
+        }
+        if crate::transaction::pending(id) {
+            return Err(format!("extension {id} is changing versions"));
+        }
+        if spec.writes_userdata {
+            return sys::try_with_lock(|| {
+                crate::transaction::recover_all(false)?;
+                let current = read_state(id)?;
+                if state.revision != current.revision || state.active_version != current.active_version {
+                    return Err(format!("extension {id} changed before invoking {method}"));
+                }
+                apply_controller(host, &extension, &current, "invoke", reason, changed_keys, method, request)
+            });
         }
     }
     if extension.manifest.is_environment() {
+        cleanup_disabled_controller(id)?;
+        return Ok(Value::Null);
+    }
+    if extension.manifest.is_data_only() {
+        if state.enabled {
+            prepare_enabled_extension(&extension)?;
+        }
         cleanup_disabled_controller(id)?;
         return Ok(Value::Null);
     }
@@ -179,30 +226,25 @@ fn apply_command_method(
                     .and_then(|value| value.get("refresh"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                // A failed update still lists what the device has; the page
-                // reads each source's result from `feed_update`.
-                let mut refresh_error = None;
-                if refresh
-                    && crate::feed::list_feed_sources()?.iter().any(|source| {
-                        source.enabled
-                            && source.feeds_text.lines().any(|line| {
-                                matches!(line.split_whitespace().next(), Some("src" | "src/gz"))
-                            })
-                    })
-                {
-                    refresh_error = crate::feed::refresh().err();
-                }
                 // Current pages load icons by URL; older ones expect them inline.
                 let icon_urls = request
                     .as_ref()
                     .and_then(|value| value.get("icon_urls"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut list = marketplace_list_packages(icon_urls)?;
-                if let (Some(error), Some(object)) = (refresh_error, list.as_object_mut()) {
-                    object.insert("refresh_error".into(), json!(error));
+                if let Some(id) = request
+                    .as_ref()
+                    .and_then(|value| value.get("load_id"))
+                    .and_then(Value::as_str)
+                {
+                    return crate::catalog_load::poll(id);
                 }
-                return Ok(list);
+                if request.as_ref().and_then(|value| value.get("watch")) == Some(&Value::Bool(true)) {
+                    return crate::catalog_load::start(move |log| {
+                        marketplace_list_packages(icon_urls, refresh, Some(log))
+                    });
+                }
+                return marketplace_list_packages(icon_urls, refresh, None);
             }
             "list_sources" => {
                 return Ok(marketplace_list_sources()?);
@@ -454,7 +496,25 @@ struct MarketplaceDiskCache {
     packages: Value,
 }
 
-fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
+fn marketplace_list_packages(
+    icon_urls: bool,
+    refresh: bool,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Value, String> {
+    // A failed update still lists what the device has; the page reads each
+    // source's result from `feed_update`.
+    let refresh_error = if refresh
+        && crate::feed::list_feed_sources()?.iter().any(|source| {
+            source.enabled
+                && source.feeds_text.lines().any(|line| {
+                    matches!(line.split_whitespace().next(), Some("src" | "src/gz"))
+                })
+        })
+    {
+        crate::feed::refresh_with_policy(true, log).err()
+    } else {
+        None
+    };
     let icons = Path::new(paths::MARKETPLACE_ICONS);
     let mut result = if let Ok(fingerprint) = marketplace_fingerprint() {
         if let Some(cached) = read_marketplace_cache(&fingerprint)
@@ -462,12 +522,12 @@ fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
         {
             cached
         } else {
-            let built = build_marketplace_list_packages(icons)?;
+            let built = build_marketplace_list_packages(icons, log)?;
             let _ = write_marketplace_cache(&fingerprint, &built);
             built
         }
     } else {
-        build_marketplace_list_packages(icons)?
+        build_marketplace_list_packages(icons, log)?
     };
     if !icon_urls {
         inline_marketplace_icons(icons, &mut result);
@@ -475,6 +535,9 @@ fn marketplace_list_packages(icon_urls: bool) -> Result<Value, String> {
     if let Some(object) = result.as_object_mut() {
         object.insert("storage".into(), marketplace_storage());
         object.insert("feed_update".into(), crate::feed::update_status());
+        if let Some(error) = refresh_error {
+            object.insert("refresh_error".into(), json!(error));
+        }
     }
     Ok(result)
 }
@@ -543,11 +606,14 @@ fn inline_marketplace_icons(icons: &Path, list: &mut Value) {
     }
 }
 
-fn build_marketplace_list_packages(icons: &Path) -> Result<Value, String> {
+fn build_marketplace_list_packages(
+    icons: &Path,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<Value, String> {
     use crate::manifest::{installed_versions, load_installed, PageIcon};
     use std::collections::BTreeSet;
 
-    let available = crate::feed::available_extensions();
+    let available = crate::feed::available_extensions_logged(log);
     let mut seen = BTreeSet::new();
     let mut packages = Vec::new();
 
@@ -849,7 +915,7 @@ fn marketplace_fingerprint() -> Result<String, String> {
 }
 
 fn read_marketplace_cache(fingerprint: &str) -> Option<Value> {
-    let data = fs::read(paths::MARKETPLACE_CACHE).ok()?;
+    let data = fs::read(paths::cache_path(paths::MARKETPLACE_CACHE)).ok()?;
     let cache: MarketplaceDiskCache = serde_json::from_slice(&data).ok()?;
     if cache.version != MARKETPLACE_CACHE_VERSION || cache.fingerprint != fingerprint {
         return None;
@@ -869,7 +935,7 @@ fn write_marketplace_cache(fingerprint: &str, packages: &Value) -> Result<(), St
     .map_err(|e| e.to_string())?;
     let mut payload = payload;
     payload.push(b'\n');
-    sys::atomic_write(Path::new(paths::MARKETPLACE_CACHE), &payload, 0o600)
+    sys::atomic_write(&paths::cache_path(paths::MARKETPLACE_CACHE), &payload, 0o600)
 }
 
 fn installed_custom_icon_data_url(manifest: &Manifest) -> String {
@@ -1076,7 +1142,9 @@ pub fn reconcile_all(host: &Host, generation: &str) -> Result<(), String> {
         .generation
         .lock()
         .map_err(|_| "host state lock is poisoned".to_string())? = generation.to_owned();
-    sys::with_lock(initialize_default_enabled_states)?;
+    // Never wait for the manager lock on the bus thread: a package job holding
+    // it calls back into this host. Core retries a busy reply.
+    sys::try_with_startup_write_lock(initialize_default_enabled_states)?;
     let (mut candidates, mut failures) = read_candidates()?;
     prioritize_enabled(&mut candidates);
     let (legacy, serial) = split_legacy_starts(candidates, &mut failures);
@@ -1098,7 +1166,7 @@ pub fn reconcile_all(host: &Host, generation: &str) -> Result<(), String> {
 // barrier and will retry any failed or incomplete prewarm operation.
 pub fn prewarm() -> Result<(), String> {
     eprintln!("extension prewarm: discovering enabled legacy services");
-    sys::with_lock(initialize_default_enabled_states)?;
+    sys::try_with_startup_write_lock(initialize_default_enabled_states)?;
     let (mut candidates, mut failures) = read_candidates()?;
     prioritize_enabled(&mut candidates);
     let (legacy, _) = split_legacy_starts(candidates, &mut failures);
@@ -1597,6 +1665,10 @@ fn ensure_helper(
         "controller"
     };
     let mut reuse_key = format!("sandbox-v4:{}:{mode}", extension.manifest.version);
+    let stop_timeout = extension.manifest.stop_timeout_seconds;
+    if let Some(seconds) = stop_timeout {
+        reuse_key.push_str(&format!(":stop={seconds}"));
+    }
     if let Some(account) = account {
         reuse_key.push_str(&format!(":uid={}", account.id));
     }
@@ -1638,8 +1710,8 @@ fn ensure_helper(
         format!("--unit={}", paths::helper_unit(id)),
         format!("--slice={}", paths::EXTENSIONS_SLICE),
         "--property=Restart=no".into(),
-        "--property=KillMode=control-group".into(),
-        "--property=TimeoutStopSec=5s".into(),
+        format!("--property=KillMode={}", if stop_timeout.is_some() { "mixed" } else { "control-group" }),
+        format!("--property=TimeoutStopSec={}s", stop_timeout.map_or(5, |seconds| seconds + 5)),
         "--property=BindsTo=onekvm.service".into(),
         "--property=After=onekvm.service".into(),
     ];
@@ -1677,6 +1749,9 @@ fn ensure_helper(
             .to_string_lossy()
             .into_owned(),
     ]);
+    if let Some(seconds) = stop_timeout {
+        arguments.insert(0, format!("--setenv=ONEKVM_HELPER_STOP_TIMEOUT={seconds}"));
+    }
     arguments.extend(controller_command.into_iter().skip(1));
     if let Err(error) = systemd_run(&arguments) {
         if extension.manifest.runtime_image.is_some() {

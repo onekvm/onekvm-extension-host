@@ -1,4 +1,5 @@
 mod catalog;
+mod catalog_load;
 mod cli;
 mod contributions;
 mod control;
@@ -13,6 +14,7 @@ mod host;
 mod install;
 mod ipk;
 mod ipks;
+mod job;
 mod kernel_identity;
 mod lifecycle;
 mod manifest;
@@ -30,6 +32,8 @@ mod runtime_identity;
 mod sandbox;
 mod settings;
 mod state;
+mod storage;
+mod storage_client;
 mod sys;
 mod system_plugin;
 mod transaction;
@@ -45,6 +49,8 @@ fn main() {
         helper::run(rest.into_iter().skip(1).collect())
     } else if rest.first().map(String::as_str) == Some("--runtime-image") {
         runtime_image::command(&rest[1..]).map_err(Into::into)
+    } else if rest.first().map(String::as_str) == Some("job-run") {
+        job::run(&argv0, &rest[1..])
     } else if rest.is_empty() && is_host_binary(&argv0) {
         run_host()
     } else {
@@ -68,8 +74,19 @@ fn is_host_binary(argv0: &str) -> bool {
 }
 
 fn run_host() -> Result<(), Box<dyn std::error::Error>> {
-    host::repair_permissions()?;
-    sys::with_lock(|| transaction::recover_all(false))?;
+    if let Some(_write) = storage::begin_write_unless_read_only()? {
+        host::repair_permissions()?;
+    }
+    // A package job (onekvm-extension-job@.service) may hold the lock across a
+    // Core restart, which restarts this host. That job recovered interrupted
+    // transactions before it started and needs this host to finish, so do not
+    // wait for it.
+    match sys::try_with_startup_write_lock(|| transaction::recover_all(false)) {
+        Err(err) if err == sys::BUSY => {
+            eprintln!("extension host: a package job is running; skipping startup recovery");
+        }
+        result => result?,
+    }
     let host = Box::into_raw(Box::new(host::Host::new()));
     let status = unsafe { ffi::onekvm_host_serve(host.cast()) };
     unsafe {

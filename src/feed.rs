@@ -103,11 +103,17 @@ pub struct AvailableExtension {
 }
 
 pub fn available_extensions() -> BTreeMap<String, AvailableExtension> {
+    available_extensions_logged(None)
+}
+
+pub fn available_extensions_logged(
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> BTreeMap<String, AvailableExtension> {
     let Ok(policy) = load_feed_policy(paths::TRUSTED_FEEDS) else {
         return BTreeMap::new();
     };
     if validate_policy_freshness(&policy).is_err() {
-        if refresh_if_stale().is_err() {
+        if refresh_with_policy(false, log).is_err() {
             return BTreeMap::new();
         }
     }
@@ -248,11 +254,11 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn refresh() -> Result<(), String> {
-    refresh_with_policy(true)
+    refresh_with_policy(true, None)
 }
 
 pub fn refresh_if_stale() -> Result<(), String> {
-    refresh_with_policy(false)
+    refresh_with_policy(false, None)
 }
 
 pub fn update_status() -> serde_json::Value {
@@ -267,7 +273,10 @@ pub fn update_status() -> serde_json::Value {
     })
 }
 
-fn refresh_with_policy(force: bool) -> Result<(), String> {
+pub fn refresh_with_policy(
+    force: bool,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), String> {
     crate::network_policy::require("extensions")?;
     let policy = load_feed_policy(paths::TRUSTED_FEEDS)?;
     if !force && fresh_enough(&policy) {
@@ -310,7 +319,7 @@ fn refresh_with_policy(force: bool) -> Result<(), String> {
             sources: Vec::new(),
         });
 
-        let (sources, result) = update_sources(&policy);
+        let (sources, result) = update_sources(&policy, log);
         let state = if result.is_err() {
             "failed"
         } else if sources.iter().any(|source| !source.ok) {
@@ -351,8 +360,11 @@ fn fresh_enough(policy: &FeedPolicy) -> bool {
 /// Updates each package source on its own, so one that fails leaves the
 /// others current. The update fails when the distribution feed fails, or
 /// when every source fails.
-fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>) {
-    if let Err(err) = feed_keys::prepare_keyring(&policy.keys) {
+fn update_sources(
+    policy: &FeedPolicy,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> (Vec<SourceUpdate>, Result<(), String>) {
+    if let Err(err) = feed_keys::prepare_keyring(&policy.keys, log) {
         return (Vec::new(), Err(err));
     }
     let base = match opkg_base_config() {
@@ -369,18 +381,22 @@ fn update_sources(policy: &FeedPolicy) -> (Vec<SourceUpdate>, Result<(), String>
             custom_source_key(&path).unwrap_or_default()
         };
         let outcome = if builtin {
-            crate::feed_mirrors::refresh(|| {
+            crate::feed_mirrors::refresh(log, || {
                 // Recheck the selected URL against the image's distribution trust policy.
                 let selected = load_feed_policy(paths::TRUSTED_FEEDS)
                     .map_err(|err| FetchError::new(Failure::Rejected, err))?;
-                update_source_lists(&base, &path)?;
+                update_source_lists(&base, &path, log)?;
                 relax_opkg_list_permissions();
+                if !selected.keys.is_empty() {
+                    record_index_refresh(Path::new(paths::OPKG_LISTS), &selected.package_lists)
+                        .map_err(|err| FetchError::new(Failure::Failed, err))?;
+                }
                 validate_source_lists(&selected, &path).map_err(|err| {
                     FetchError::new(Failure::Rejected, format!("reject package feed: {err}"))
                 })
             })
         } else {
-            update_source_lists(&base, &path).map(|()| {
+            update_source_lists(&base, &path, log).map(|()| {
                 relax_opkg_list_permissions();
                 String::new()
             })
@@ -469,7 +485,11 @@ fn opkg_base_config_at(directory: &Path) -> Result<String, String> {
 }
 
 /// Updates the lists of one source file, leaving every other list as it is.
-fn update_source_lists(base: &str, source: &Path) -> Result<(), FetchError> {
+fn update_source_lists(
+    base: &str,
+    source: &Path,
+    log: Option<&crate::catalog_load::CommandLog>,
+) -> Result<(), FetchError> {
     let failed = |detail: String| FetchError::new(Failure::Failed, detail);
     let text = fs::read_to_string(source)
         .map_err(|e| failed(format!("read {}: {e}", source.display())))?;
@@ -482,7 +502,7 @@ fn update_source_lists(base: &str, source: &Path) -> Result<(), FetchError> {
         .map_err(|e| failed(format!("prepare {}: {e}", directory.display())))?;
     let config = directory.join(&name);
     sys::atomic_write(&config, format!("{base}\n{text}").as_bytes(), 0o600).map_err(failed)?;
-    let result = sys::opkg_update_with(&config);
+    let result = sys::opkg_update_with(&config, log);
     let _ = fs::remove_file(&config);
     result.map_err(|error| crate::feed_mirrors::update_failure(&error))
 }
@@ -554,6 +574,18 @@ fn validate_policy_freshness(policy: &FeedPolicy) -> Result<(), String> {
         {
             return Err(format!("feed index {name} needs refreshing"));
         }
+    }
+    Ok(())
+}
+
+fn record_index_refresh(lists_root: &Path, package_lists: &[String]) -> Result<(), String> {
+    // opkg preserves the server's Last-Modified time. The local freshness
+    // window starts when opkg successfully downloads and verifies the index.
+    let refreshed_at = SystemTime::now();
+    for name in package_lists {
+        fs::File::open(lists_root.join(name))
+            .and_then(|file| file.set_modified(refreshed_at))
+            .map_err(|err| format!("record refresh of feed index {name}: {err}"))?;
     }
     Ok(())
 }
@@ -1194,14 +1226,27 @@ mod tests {
     use super::{
         custom_feed_path, custom_source_key, encode_source_file, icon_data_url_from_package_fields,
         load_feed_policy_at, manifest_from_package_fields, opkg_base_config_at,
-        parse_source_metadata, parse_url, set_path_enabled, valid_feed_source_display_name,
-        valid_icon_data_url, validate_custom_feed_text, validate_source_trust, SourceKey,
+        parse_source_metadata, parse_url, record_index_refresh, set_path_enabled,
+        valid_feed_source_display_name, valid_icon_data_url, validate_custom_feed_text,
+        validate_source_trust, SourceKey,
     };
     use crate::{feed_keys, paths};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn verified_refresh_records_local_time_without_changing_index_bytes() {
+        let root = unique_temp_dir();
+        let index = root.join("catalog");
+        fs::write(&index, b"signed index").unwrap();
+        fs::File::open(&index).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        record_index_refresh(&root, &["catalog".into()]).unwrap();
+        assert!(fs::metadata(&index).unwrap().modified().unwrap().elapsed().unwrap().as_secs() < 900);
+        assert_eq!(fs::read(&index).unwrap(), b"signed index");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn external_sources_require_explicit_trust_and_cannot_replace_metadata() {

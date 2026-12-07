@@ -257,6 +257,21 @@ pub fn prepare(
         state::prepare_runtime_dirs(&manifest.id)?;
         return Ok(None);
     }
+    let mut write = crate::storage::begin_write()?;
+    let result = prepare_with_write(manifest, quiesce);
+    match result {
+        Ok(account) => {
+            write.finish()?;
+            Ok(account)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn prepare_with_write(
+    manifest: &Manifest,
+    quiesce: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<Account>, String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

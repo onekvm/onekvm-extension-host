@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <linux/capability.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,6 +16,8 @@
 #define HOST_PATH "/org/onekvm/ExtensionHost1"
 #define HOST_IFACE "org.onekvm.ExtensionHost1"
 #define HOST_ERR "org.onekvm.ExtensionHost1.Error.Failed"
+/* A package job holds the manager lock; Core retries the call. */
+#define HOST_BUSY "org.onekvm.ExtensionHost1.Error.Busy"
 #define HELPER_PATH "/org/onekvm/ExtensionHelper1"
 #define HELPER_IFACE "org.onekvm.ExtensionHelper1"
 #define CORE_NAME "org.onekvm.Core1"
@@ -74,6 +77,17 @@ static int fail(sd_bus_error *error, char *message) {
     int result = sd_bus_error_setf(error, HOST_ERR, "%s", text);
     free(message);
     return result < 0 ? result : -EIO;
+}
+
+/* Rust lock-taking calls return 1 when the manager lock is busy. */
+static int fail_status(sd_bus_error *error, int status, char *message) {
+    const char *text = message && message[0] ? message : "extension manager busy";
+    int result;
+    if (status != 1)
+        return fail(error, message);
+    result = sd_bus_error_setf(error, HOST_BUSY, "%s", text);
+    free(message);
+    return result < 0 ? result : -EBUSY;
 }
 
 static int read_string_array(sd_bus_message *message, char ***out, size_t *count) {
@@ -320,8 +334,8 @@ static int append_bind_paths_property(sd_bus_message *message, const char *name,
         } else {
             destination = word;
         }
-        /* (source, destination, ignore_enoent, recursive) */
-        result = sd_bus_message_append(message, "(ssbt)", source, destination, 0, 0);
+        /* (source, destination, ignore_enoent, mount_flags) */
+        result = sd_bus_message_append(message, "(ssbt)", source, destination, 0, UINT64_C(0));
         if (result < 0)
             goto out;
     }
@@ -414,6 +428,7 @@ static int append_transient_property(sd_bus_message *message,
         result = append_bind_paths_property(message, name, value);
     } else if (strcmp(name, "ReadOnlyPaths") == 0 ||
                strcmp(name, "ReadWritePaths") == 0 ||
+               strcmp(name, "InaccessiblePaths") == 0 ||
                strcmp(name, "ExtensionDirectories") == 0 ||
                strcmp(name, "SupplementaryGroups") == 0 ||
                strcmp(name, "SystemCallArchitectures") == 0 ||
@@ -459,7 +474,7 @@ static int append_transient_property(sd_bus_message *message,
                 if (result >= 0)
                     result = sd_bus_message_append(message, "(sv)",
                                                    "CPUQuotaPerSecUSec", "t",
-                                                   percent * 10000ull);
+                                                   percent * UINT64_C(10000));
             }
         }
     } else if (strcmp(name, "LimitNOFILE") == 0) {
@@ -1199,7 +1214,7 @@ static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_er
     if (result != 0) {
         if (notify < 0 && err == NULL)
             err = strdup("notify systemd after extension reconcile failed");
-        return fail(error, err);
+        return fail_status(error, result, err);
     }
     free(err);
     if (notify < 0)
@@ -1211,7 +1226,7 @@ static int host_prewarm(sd_bus_message *message, void *userdata, sd_bus_error *e
     char *err = NULL;
     int result = onekvm_host_prewarm(userdata, &err);
     if (result != 0)
-        return fail(error, err);
+        return fail_status(error, result, err);
     free(err);
     return sd_bus_reply_method_return(message, "");
 }
@@ -1252,6 +1267,7 @@ static const sd_bus_vtable host_vtable[] = {
     SD_BUS_METHOD("CheckHealth", "st", "", host_simple, 0),
     SD_BUS_METHOD("Enable", "st", "", host_simple, 0),
     SD_BUS_METHOD("Disable", "st", "", host_simple, 0),
+    SD_BUS_METHOD("DisablePlugin", "st", "", host_simple, 0),
     SD_BUS_METHOD("Reconcile", "st", "", host_simple, 0),
     SD_BUS_METHOD("LoadNetworkModule", "st", "", host_simple, 0),
     SD_BUS_METHOD("Prewarm", "", "", host_prewarm, 0),
@@ -1512,7 +1528,7 @@ static const sd_bus_vtable helper_vtable[] = {
     SD_BUS_VTABLE_END,
 };
 
-static int helper_client_bus(const char *unique, sd_bus **bus, sd_bus_message **reply,
+static int helper_client_bus(const char *unique, sd_bus **bus, sd_bus_message **reply, char **err,
                              const char *method, const char *types, ...) {
     sd_bus *connection = NULL;
     int result = sd_bus_default_system(&connection);
@@ -1531,7 +1547,11 @@ static int helper_client_bus(const char *unique, sd_bus **bus, sd_bus_message **
         if (result < 0)
             goto out;
     }
-    result = sd_bus_call(connection, message, 35000000, NULL, reply);
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    result = sd_bus_call(connection, message, 35000000, &error, reply);
+    if (result < 0 && err)
+        *err = strdup(sd_bus_error_is_set(&error) ? error.message : strerror(-result));
+    sd_bus_error_free(&error);
 out:
     sd_bus_message_unref(message);
     if (result < 0)
@@ -1544,7 +1564,7 @@ out:
 int onekvm_helper_client_ping(const char *unique, char **id) {
     sd_bus *bus = NULL;
     sd_bus_message *reply = NULL;
-    int result = helper_client_bus(unique, &bus, &reply, "Ping", NULL);
+    int result = helper_client_bus(unique, &bus, &reply, NULL, "Ping", NULL);
     if (result < 0)
         return result;
     const char *value = NULL;
@@ -1627,14 +1647,15 @@ out:
     return result < 0 ? result : 0;
 }
 
-int onekvm_helper_client_simple(const char *unique, const char *method, const char *name) {
+int onekvm_helper_client_simple(const char *unique, const char *method, const char *name,
+                                char **err) {
     sd_bus *bus = NULL;
     sd_bus_message *reply = NULL;
     int result;
     if (name)
-        result = helper_client_bus(unique, &bus, &reply, method, "s", name);
+        result = helper_client_bus(unique, &bus, &reply, err, method, "s", name);
     else
-        result = helper_client_bus(unique, &bus, &reply, method, NULL);
+        result = helper_client_bus(unique, &bus, &reply, err, method, NULL);
     sd_bus_message_unref(reply);
     if (bus)
         sd_bus_unref(bus);
@@ -1721,7 +1742,34 @@ out:
     return result < 0 ? result : 0;
 }
 
-int onekvm_helper_serve(void *helper) {
+static int helper_wait(sd_bus *bus, int shutdown_fd, uint64_t wait_usec) {
+    if (shutdown_fd < 0)
+        return sd_bus_wait(bus, wait_usec);
+    int fd = sd_bus_get_fd(bus);
+    if (fd < 0)
+        return fd;
+    int events = sd_bus_get_events(bus);
+    if (events < 0)
+        return events;
+    uint64_t bus_timeout;
+    int result = sd_bus_get_timeout(bus, &bus_timeout);
+    if (result < 0)
+        return result;
+    uint64_t now = now_usec();
+    if (bus_timeout != UINT64_MAX) {
+        uint64_t remaining = bus_timeout > now ? bus_timeout - now : 0;
+        if (remaining < wait_usec)
+            wait_usec = remaining;
+    }
+    int millis = wait_usec == UINT64_MAX ? -1 :
+        wait_usec / 1000 >= INT_MAX ? INT_MAX : (int)((wait_usec + 999) / 1000);
+    struct pollfd descriptors[] = {{ fd, (short)events, 0 }, { shutdown_fd, POLLIN, 0 }};
+    if (poll(descriptors, 2, millis) < 0)
+        return errno == EINTR ? 0 : -errno;
+    return descriptors[1].revents ? 1 : 0;
+}
+
+int onekvm_helper_serve(void *helper, int shutdown_fd) {
     sd_bus *bus = NULL;
     int result = sd_bus_default_system(&bus);
     if (result < 0)
@@ -1746,10 +1794,10 @@ int onekvm_helper_serve(void *helper) {
             continue;
         if (onekvm_helper_should_exit(helper))
             break;
-        result = sd_bus_wait(bus, onekvm_helper_wait_usec(helper));
+        result = helper_wait(bus, shutdown_fd, onekvm_helper_wait_usec(helper));
         if (result < 0)
             goto out;
-        if (onekvm_helper_should_exit(helper))
+        if ((shutdown_fd >= 0 && result == 1) || onekvm_helper_should_exit(helper))
             break;
     }
     result = 0;

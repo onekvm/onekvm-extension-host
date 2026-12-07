@@ -1,6 +1,6 @@
 SUMMARY = "OneKVM extension host, lifecycle policy, and manager CLI"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://LICENSE;md5=8a5a0a588995e3e2c2bfa68f5413df57"
+LICENSE = "GPL-3.0-only"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 PR = "r41"
 OPKGBUILDCMD = "opkg-build -Z gzip"
 
@@ -28,6 +28,7 @@ do_install() {
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-extension
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-extension-manager
     ln -sf onekvm-extension-host ${D}${bindir}/onekvm-plugin-manager
+    install -m0755 ${S}/packaging/kvmfs ${D}${bindir}/kvmfs
 
     install -Dm0644 ${S}/packaging/onekvm-extension-host.service \
         ${D}${systemd_system_unitdir}/onekvm-extension-host.service
@@ -35,10 +36,19 @@ do_install() {
         ${D}${systemd_system_unitdir}/onekvm-plugin-update.service
     install -m0644 ${S}/packaging/onekvm-extension-image@.service \
         ${S}/packaging/onekvm-extension-image-check@.service ${D}${systemd_system_unitdir}/
+    install -Dm0644 ${S}/packaging/onekvm-extension-job@.service \
+        ${D}${systemd_system_unitdir}/onekvm-extension-job@.service
+    install -m0644 ${S}/packaging/onekvm-userdata-* ${D}${systemd_system_unitdir}/
+    install -Dm0644 ${S}/packaging/30-onekvm-container-write.conf \
+        ${D}${systemd_system_unitdir}/systemd-nspawn@.service.d/30-onekvm-container-write.conf
+    install -d ${D}${systemd_system_unitdir}/onekvm.target.wants
+    ln -s ../onekvm-userdata-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-write.socket
+    ln -s ../onekvm-userdata-extension-write.socket ${D}${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-extension-write.socket
     install -d ${D}${systemd_system_unitdir}/onekvm-pre.target.requires
     ln -s ../onekvm-plugin-update.service \
         ${D}${systemd_system_unitdir}/onekvm-pre.target.requires/onekvm-plugin-update.service
     install -d ${D}${datadir}/onekvm
+    printf '1\n' >${D}${datadir}/onekvm/userdata-write-protocol
     if [ -f ${S}/src/network_policy.rs ]; then
         printf '1\n' >${D}${datadir}/onekvm/extension-network-policy-v1
     fi
@@ -58,6 +68,8 @@ do_install() {
         ${D}${docdir}/onekvm/extension-controller-v1.md
     install -Dm0644 ${S}/docs/extension-command-method-v1.md \
         ${D}${docdir}/onekvm/extension-command-method-v1.md
+    install -Dm0644 ${S}/docs/extension-storage-write-v1.md \
+        ${D}${docdir}/onekvm/extension-storage-write-v1.md
     install -Dm0644 ${S}/docs/extension-points.md \
         ${D}${docdir}/onekvm/extension-points.md
     install -Dm0644 ${S}/docs/extension-logging-v1.md \
@@ -96,6 +108,10 @@ RPROVIDES:${PN} += "onekvm-plugin-manager"
 RPROVIDES:${PN} += "onekvm-extension-runtime-image"
 RDEPENDS:${PN} += "shadow"
 RPROVIDES:${PN} += "onekvm-extension-dedicated-account"
+RPROVIDES:${PN} += "onekvm-extension-storage-continuous-write"
+RPROVIDES:${PN} += "onekvm-extension-storage-transaction-write"
+RPROVIDES:${PN} += "onekvm-extension-storage-runtime-write"
+RPROVIDES:${PN} += "onekvm-extension-graceful-stop"
 RREPLACES:${PN} += "onekvm-plugin-manager"
 RCONFLICTS:${PN} += "onekvm-plugin-manager"
 
@@ -103,7 +119,11 @@ FILES:${PN} += "\
     ${systemd_system_unitdir}/onekvm-plugin-update.service \
     ${systemd_system_unitdir}/onekvm-extension-image@.service \
     ${systemd_system_unitdir}/onekvm-extension-image-check@.service \
+    ${systemd_system_unitdir}/onekvm-extension-job@.service \
     ${systemd_system_unitdir}/onekvm-pre.target.requires \
+    ${systemd_system_unitdir}/onekvm-userdata-* \
+    ${systemd_system_unitdir}/systemd-nspawn@.service.d/30-onekvm-container-write.conf \
+    ${systemd_system_unitdir}/onekvm.target.wants/onekvm-userdata-* \
     ${datadir}/onekvm \
     ${datadir}/dbus-1/system.d/org.onekvm.ExtensionHost1.conf \
     ${datadir}/dbus-1/system-services/org.onekvm.ExtensionHost1.service \

@@ -28,6 +28,7 @@ extern "C" {
         unique: *const c_char,
         method: *const c_char,
         name: *const c_char,
+        err: *mut *mut c_char,
     ) -> c_int;
     fn onekvm_helper_client_exec(
         unique: *const c_char,
@@ -100,28 +101,21 @@ pub fn call(id: &str, method: &str, args: &[Value]) -> Result<Vec<Value>, String
             let text = unsafe { take_string(id_ptr) };
             Ok(vec![Value::String(text)])
         }
-        "Remove" | "Restart" => {
-            let name = args
-                .first()
-                .and_then(Value::as_str)
-                .ok_or_else(|| "helper name is required".to_string())?;
-            let name = c_string(name)?;
-            let method = c_string(method)?;
+        "Remove" | "Restart" | "RemoveAll" => {
+            let name = if method == "RemoveAll" {
+                None
+            } else {
+                Some(c_string(args.first().and_then(Value::as_str)
+                    .ok_or_else(|| "helper name is required".to_owned())?)?)
+            };
+            let method_name = c_string(method)?;
+            let mut error = std::ptr::null_mut();
             let status = unsafe {
-                onekvm_helper_client_simple(unique.as_ptr(), method.as_ptr(), name.as_ptr())
+                onekvm_helper_client_simple(unique.as_ptr(), method_name.as_ptr(),
+                    name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()), &mut error)
             };
             if status != 0 {
-                return Err(fail(status, method.to_str().unwrap_or("helper")));
-            }
-            Ok(Vec::new())
-        }
-        "RemoveAll" => {
-            let method = c_string("RemoveAll")?;
-            let status = unsafe {
-                onekvm_helper_client_simple(unique.as_ptr(), method.as_ptr(), std::ptr::null())
-            };
-            if status != 0 {
-                return Err(fail(status, "RemoveAll"));
+                return Err(if error.is_null() { fail(status, method) } else { unsafe { take_string(error) } });
             }
             Ok(Vec::new())
         }

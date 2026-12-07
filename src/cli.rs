@@ -30,6 +30,8 @@ commands:
   configure <id>  (JSON request on stdin)
   refresh
   feed-status
+  storage-write-holders
+  storage-mode [status|auto|rw|ro|reconcile]
   install <onekvm-extension-name> [--enable-after-install=true|false]
   install-local [--enable-after-install=true|false]  (IPK or IPKS on stdin)
   inspect-local-path <staged-path>
@@ -43,6 +45,25 @@ commands:
 pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err(usage(argv0).into());
+    }
+    if args[0] == "storage-write-broker" && args.len() == 1 {
+        return Ok(crate::storage::broker()?);
+    }
+    if args[0] == "storage-reconcile-service" && args.len() == 1 {
+        return Ok(crate::storage::reconcile_service()?);
+    }
+    if args[0] == "storage-write-extension" && args.len() == 1 {
+        return Ok(crate::storage_client::serve()?);
+    }
+    if args[0] == "storage-write-lease" && args.len() == 1 {
+        return Ok(crate::storage::lease_stdio()?);
+    }
+    if args[0] == "storage-with-write" {
+        return Ok(crate::storage::run_with_write(&args[1..])?);
+    }
+    if args[0] == "storage-mode" {
+        let value = crate::storage::command(&args[1..])?;
+        return Ok(write_json(&value)?);
     }
     if args[0].starts_with("update-") {
         let value = sys::with_lock(|| crate::update::command(args, &mut io::stdin()))?;
@@ -68,6 +89,7 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         "install",
         "refresh",
         "feed-status",
+        "storage-write-holders",
         "install-local",
         "inspect-local-path",
         "install-local-path",
@@ -85,12 +107,6 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         write_json(&feed::update_status())?;
         return Ok(());
     }
-    // The installer holds this lock until completion. Progress only reads the
-    // host's in-memory snapshot and must stay available while that job runs.
-    let progress_query = args.len() == 3
-        && args[0] == "invoke"
-        && args[1] == "plugin-marketplace"
-        && args[2] == "install_progress";
     let read_only_query = matches!(
         args[0].as_str(),
         "list"
@@ -100,12 +116,15 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
             | "detail"
             | "status"
             | "feed-status"
+            | "storage-write-holders"
             | "inspect-local-path"
     );
     // A local upload must pass authentication before recovery or migration
     // can modify the installed state. The local installer does both under its lock.
     let local_install = matches!(args[0].as_str(), "install-local" | "install-local-path");
-    if !progress_query && args[0] != "refresh" && !read_only_query && !local_install {
+    // The host classifies method invocations using the installed manifest and
+    // provides the write window there for CLI, API and D-Bus callers.
+    if !matches!(args[0].as_str(), "refresh" | "invoke") && !read_only_query && !local_install {
         sys::with_lock(|| {
             crate::transaction::recover_all(true)?;
             lifecycle::migrate_legacy_layout()
@@ -113,6 +132,10 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_err(|err| format!("migrate extension configuration: {err}"))?;
     }
     match args[0].as_str() {
+        "storage-write-holders" => {
+            require_len(args, 1, "storage-write-holders takes no arguments")?;
+            write_json(&sys::with_inventory_lock(crate::storage::holders)?)?;
+        }
         "load-network-module" => {
             require_len(args, 2, "load-network-module requires <module>")?;
             crate::dbus_client::load_network_module(&args[1])?;

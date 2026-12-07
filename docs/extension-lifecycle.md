@@ -46,10 +46,12 @@ original mutation revision, so a concurrent invalidation is not lost.
 
 ## Upgrade and activation transactions
 
-The privileged package-manager host must be able to write signed runtime
-dependencies to `/usr`, including `/usr/bin`, `/usr/sbin` and libraries.
-`ProtectSystem=strict` stays enabled with `/usr` explicitly writable for that
-host; individual extension services keep their own read-only system mounts.
+The privileged package-manager host and its package jobs must be able to write
+the files that signed packages and runtime dependencies ship in `/etc`, `/usr`
+and `/var`, such as `/etc/openvpn/client` or `/etc/ppp`. opkg only warns when
+one of those directories is read-only and still reports a successful install.
+`ProtectSystem=strict` stays enabled with these directories explicitly
+writable; individual extension services keep their own read-only system mounts.
 Controller health checks must validate required runtime executables as well as
 settings. A missing runtime returns configuration exit status 78 from the
 service, which suppresses automatic restart until the installation is repaired.
@@ -84,6 +86,18 @@ operation. An incomplete pre-install snapshot only restores the original state.
 The Core HTTP bridge gives package mutations a five-minute deadline so sandbox
 health checks and rollback can finish on slower devices. Older Core versions
 may return an earlier HTTP timeout; the durable journal remains recoverable.
+
+Core runs package mutations (install, remove, purge, feed refresh, `activate`,
+`restore` and the `update-*` steps except `update-status`) as
+`onekvm-extension-job@<id>.service`. Core writes
+`/run/onekvm/extension-jobs/<id>.json` (`{"args": [...], "stdin": <staged
+upload or null>}`), starts the unit and reads `<id>.result`
+(`{"ok", "stdout", "error"}`). The job runs in the host's sandbox, is charged to
+its own cgroup and is not bound to `onekvm.service`: it finishes when Core
+restarts or the HTTP request is dropped. A host restarted with Core skips
+startup recovery while a job holds the manager lock, and `Prewarm` and
+`ReconcileAll` return `org.onekvm.ExtensionHost1.Error.Busy` instead of
+waiting on the bus thread; Core retries them.
 
 A saved enabled state can outlive its installed payload, for example when
 settings are restored after a full system installation. Disabling that missing

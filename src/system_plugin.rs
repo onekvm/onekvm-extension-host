@@ -327,7 +327,7 @@ pub fn load_system_plugins() -> Result<BTreeMap<String, SystemPlugin>, String> {
     let mut result = BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(true) {
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             continue;
         }
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
