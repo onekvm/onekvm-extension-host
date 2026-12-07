@@ -196,7 +196,7 @@ No extension code needs permission to create systemd units.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+GPL-3.0-only. See [LICENSE](LICENSE).
 
 Lifecycle transaction, recovery, generic contribution notifications and device
 acceptance are described in [extension-lifecycle.md](docs/extension-lifecycle.md).

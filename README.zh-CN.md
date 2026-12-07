@@ -121,7 +121,7 @@ manifest 中的 `kernel_modules` 由具备权限的 D-Bus 宿主在启用和恢�
 
 ## 许可证
 
-MIT，详见 [LICENSE](LICENSE)。
+GPL-3.0-only，详见 [LICENSE](LICENSE)。
 
 插件升级事务、失败恢复、通用贡献项通知与实机验收见
 [扩展生命周期](docs/extension-lifecycle.md)。
