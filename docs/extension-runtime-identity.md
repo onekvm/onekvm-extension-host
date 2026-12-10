@@ -20,7 +20,10 @@ from `ONEKVM_EXTENSION_CONFIG/config.json`. On an identity change the host
 stops the old runtime before transferring plugin-owned state and recreating
 the settings view. File contents and the saved settings are preserved.
 Paths outside these directories, mounted descendants, and files owned by
-the host stay outside the transfer. Store durable files without hard links.
+the host stay outside the transfer. Migration clears POSIX access and default
+ACLs from transferred state. If a migration reports a multiply linked path,
+remove its other links or replace the named path with an independent copy,
+then retry.
 
 To roll back to a release using the shared account, install or select that
 release with a dedicated-account-capable host still installed. Activate it
@@ -30,5 +33,6 @@ data back to the shared account when it next prepares the rollback runtime.
 Dedicated app-data and runtime configuration use the private group. For
 declared Unix routes, the socket directory also grants the Core service
 access to route sockets through a POSIX ACL. Route sockets should use mode
-`0660`. A dedicated extension with Unix routes or a separately packaged
+`0660`. The host removes its directory ACL when the last Unix route is removed.
+A dedicated extension with Unix routes or a separately packaged
 systemd unit also depends on `onekvm-extension-dedicated-ipc`.
