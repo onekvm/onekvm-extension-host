@@ -221,6 +221,16 @@ updates use the target image's separate offline installation path. The system up
 precheck reads the target root from SquashFS or EROFS images (`unsquashfs` or
 `dump.erofs`); the RAUC bundle around it is always SquashFS.
 
+The image supplies `ca-certificates`, `libmosquitto1` and
+`onekvm-samba-runtime`. Update the image if an extension needs a newer
+version of one of these packages. Upload the Samba frontend and any required
+kernel modules. The host starts the image's Samba manager when the frontend
+is enabled.
+
+Download prechecks use a disposable copy of the installed package inventory
+with the same feeds. Finish configuring system packages and repair any pending
+opkg records before installing extensions.
+
 ## Native browser views
 
 Settings pages and toolbox items accept `renderer: "web-component"` for native

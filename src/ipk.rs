@@ -52,7 +52,6 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "onekvm-extension-runtime-image",
     "onekvm-extension-npu-runtime",
     "onekvm-plugin-manager",
-    "onekvm-samba-runtime",
     "rathole",
     "tailscale",
     "vnt",
@@ -346,7 +345,9 @@ fn validate_dep_name(name: &str) -> Result<(), String> {
 }
 
 fn feed_dependency_allowed(name: &str) -> bool {
-    PLATFORM_DEPENDENCIES.contains(&name) || name.starts_with("onekvm-kernel-module-")
+    PLATFORM_DEPENDENCIES.contains(&name)
+        || crate::package_policy::IMAGE_ONLY_DEPENDENCIES.contains(&name)
+        || name.starts_with("onekvm-kernel-module-")
 }
 
 pub fn validate_package_dependencies(
@@ -1013,6 +1014,9 @@ mod tests {
 
         inspect("onekvm-extension-dedicated-account").unwrap();
         inspect("onekvm-extension-dedicated-account, onekvm-extension-dedicated-ipc").unwrap();
+        inspect("onekvm-extension-dedicated-account, ca-certificates, libmosquitto1 (>= 2.1.4)").unwrap();
+        inspect("onekvm-extension-dedicated-account, onekvm-samba-runtime").unwrap();
+        assert!(inspect("onekvm-extension-dedicated-account, some-system-package").is_err());
         let error = inspect("onekvm-extension-dedicated-ipc").unwrap_err();
         assert!(error.contains("requires the onekvm-extension-dedicated-account dependency"), "{error}");
     }

@@ -15,7 +15,7 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const ROOT: &str = "/data/pkg-state/extensions/transactions";
-const STATUS: &str = "/var/lib/opkg/status";
+use crate::package_policy::STATUS;
 const INFO: &str = "/var/lib/opkg/info";
 
 #[derive(Clone)]
@@ -48,6 +48,8 @@ pub struct Snapshot {
     prepared: bool,
     packages: BTreeSet<String>,
     status: String,
+    #[serde(default)]
+    full_status: Option<String>,
 }
 
 fn package_name(paragraph: &str) -> &str {
@@ -144,9 +146,9 @@ impl Snapshot {
         if Path::new(ROOT).join(id).exists() {
             return Err(format!("unfinished extension transaction: {id}"));
         }
-        let status = fs::read_to_string(STATUS).unwrap_or_default();
-        let packages = owned_packages(&status, id, &Layout::default());
-        let status = status
+        let full_status = fs::read_to_string(STATUS).map_err(|error| format!("snapshot opkg status: {error}"))?;
+        let packages = owned_packages(&full_status, id, &Layout::default());
+        let status = full_status
             .split("\n\n")
             .filter(|part| packages.contains(package_name(part)))
             .collect::<Vec<_>>()
@@ -159,6 +161,7 @@ impl Snapshot {
             prepared: false,
             packages,
             status,
+            full_status: Some(full_status),
         };
         if let Err(error) = snapshot.save() {
             let _ = crate::install::remove_extension_tree(&snapshot.directory());
@@ -276,9 +279,11 @@ impl Snapshot {
                 crate::install::remove_extension_tree(&path).map_err(|e| e.to_string())?;
             }
         }
-        let status = fs::read_to_string(&self.layout.status).unwrap_or_default();
+        let status = fs::read_to_string(&self.layout.status)
+            .map_err(|error| format!("read opkg status for rollback: {error}"))?;
         let mut packages = owned_packages(&status, &self.id, &self.layout);
         packages.extend(self.packages.iter().cloned());
+        packages.insert(format!("onekvm-extension-{}", self.id));
         if let Ok(entries) = fs::read_dir(&self.layout.info) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -374,13 +379,36 @@ impl Snapshot {
                 return Err(std::io::Error::last_os_error().to_string());
             }
         }
-        let mut restored = status
-            .split("\n\n")
-            .filter(|part| !part.trim().is_empty() && !packages.contains(package_name(part)))
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        self.restore_status(&status, &packages)
+    }
+
+    fn restore_status(&self, current: &str, packages: &BTreeSet<String>) -> Result<(), String> {
+        fn other_records<'a>(status: &'a str, packages: &BTreeSet<String>) -> Vec<&'a str> {
+            status
+                .split("\n\n")
+                .map(str::trim)
+                .filter(|part| !part.is_empty() && !packages.contains(package_name(part)))
+                .collect()
+        }
+        let saved_records: BTreeSet<_> = self.full_status.as_deref()
+            .into_iter()
+            .flat_map(|status| other_records(status, packages))
+            .collect();
+        let mut restored = other_records(current, packages);
+        if let Some(original) = &self.full_status {
+            // opkg can persist a want-install record even when it never
+            // unpacked the candidate. Preserve prior records, never new ones.
+            restored.retain(|record| saved_records.contains(record) || !record.lines().any(|line| {
+                line.strip_prefix("Status: ").is_some_and(|state| {
+                    state.starts_with("install ") && state.ends_with(" not-installed")
+                })
+            }));
+            if restored.iter().copied().collect::<BTreeSet<_>>() == saved_records {
+                return sys::atomic_write(&self.layout.status, original.as_bytes(), 0o644);
+            }
+        }
         if !self.status.is_empty() {
-            restored.push(self.status.clone());
+            restored.push(&self.status);
         }
         sys::atomic_write(
             &self.layout.status,
@@ -509,6 +537,7 @@ mod tests {
             prepared: false,
             packages: Default::default(),
             status: String::new(),
+            full_status: None,
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         let first = snapshot.payload_lock().unwrap();
@@ -554,7 +583,8 @@ mod tests {
         let original =
             "Package: onekvm-extension-example\nVersion: 1.0\nStatus: install ok installed";
         let neighbor = "Package: other\nVersion: 2.0\nStatus: install ok installed";
-        fs::write(&layout.status, format!("{original}\n\n{neighbor}\n\n")).unwrap();
+        let full_status = format!("{original}\n\n{neighbor}\n\n");
+        fs::write(&layout.status, &full_status).unwrap();
         let mut snapshot = Snapshot {
             layout: layout.clone(),
             id: "example".into(),
@@ -563,6 +593,7 @@ mod tests {
             prepared: false,
             packages: ["onekvm-extension-example".into()].into(),
             status: original.into(),
+            full_status: Some(full_status.clone()),
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         snapshot.capture_local().unwrap();
@@ -583,7 +614,7 @@ mod tests {
         .unwrap();
         fs::write(
             &layout.status,
-            format!("Package: onekvm-extension-example\nVersion: 1.1\n\n{neighbor}\n\n"),
+            format!("{neighbor}\n\nPackage: onekvm-extension-example\nVersion: 1.1\n\nPackage: stale\nStatus: install prefer not-installed\n\n"),
         )
         .unwrap();
         snapshot.restore_payload_local().unwrap();
@@ -604,9 +635,7 @@ mod tests {
             b"old package list"
         );
         let status = fs::read_to_string(&layout.status).unwrap();
-        assert!(status.contains(original));
-        assert!(status.contains(neighbor));
-        assert!(!status.contains("Version: 1.1"));
+        assert_eq!(status, full_status);
         fs::remove_dir_all(root).unwrap();
     }
 }

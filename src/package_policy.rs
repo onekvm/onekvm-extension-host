@@ -3,11 +3,14 @@
 //! optional runtimes remain installable; installed extensions remain updateable.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::{fs, os::unix::fs::symlink, path::Path};
 
 use crate::control::parse_control;
 
 const BASELINE: &str = "/usr/share/onekvm/opkg-baseline/status";
+pub(crate) const STATUS: &str = "/var/lib/opkg/status";
+pub(crate) const IMAGE_ONLY_DEPENDENCIES: &[&str] =
+    &["ca-certificates", "libmosquitto1", "onekvm-samba-runtime"];
 pub const UPDATE_HINT: &str = "System-image packages cannot be changed by plugin installation; update the signed sqfs system image if newer system dependencies are required";
 
 fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
@@ -16,9 +19,9 @@ fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
     for stanza in status.split("\n\n").filter(|part| !part.trim().is_empty()) {
         let fields = parse_control(stanza.as_bytes())
             .map_err(|error| format!("invalid system-image package baseline: {error}"))?;
-        if !fields
-            .get("Status")
-            .is_some_and(|status| status.split_whitespace().last() == Some("installed"))
+        if !fields.get("Status").is_some_and(|status| {
+            matches!(status.split_whitespace().last(), Some("installed" | "unpacked"))
+        })
         {
             continue;
         }
@@ -44,7 +47,85 @@ fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
         ]
         .map(str::to_owned),
     );
+    names.extend(IMAGE_ONLY_DEPENDENCIES.iter().map(|name| name.to_string()));
     Ok(names)
+}
+
+pub(crate) fn read_install_status(path: &Path) -> Result<String, String> {
+    let status = fs::read_to_string(path).map_err(|error| format!("read opkg status: {error}"))?;
+    if status.trim().is_empty() {
+        return Err("opkg status is empty; repair the package database before installing extensions".into());
+    }
+    for stanza in status.split("\n\n").filter(|part| !part.trim().is_empty()) {
+        let fields = parse_control(stanza.as_bytes())
+            .map_err(|error| format!("invalid opkg status: {error}"))?;
+        let name = fields.get("Package").ok_or("opkg status is missing a package name")?;
+        let state = fields.get("Status").ok_or("opkg status is missing a package state")?;
+        let state: Vec<_> = state.split_whitespace().collect();
+        match state.as_slice() {
+            [_, _, "installed"] | ["deinstall" | "purge" | "unknown", _, "not-installed" | "config-files"] => {}
+            ["install", _, "not-installed"] => {
+                return Err(format!("opkg has a pending install record for {name}; repair the package database before installing extensions"));
+            }
+            [_, _, state] => {
+                return Err(format!("opkg package {name} is {state}; finish configuring the system packages before installing extensions"));
+            }
+            _ => return Err(format!("opkg status for {name} is invalid")),
+        }
+    }
+    Ok(status)
+}
+
+pub(crate) fn validate_image_dependencies(info: &crate::ipk::PackageInfo, status: &str) -> Result<(), String> {
+    let mut required = info.dependencies.iter().filter(|dependency| {
+        IMAGE_ONLY_DEPENDENCIES.contains(&dependency.name.as_str())
+    }).peekable();
+    if required.peek().is_none() {
+        return Ok(());
+    }
+    let baseline = fs::read_to_string(BASELINE)
+        .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
+    for dependency in required {
+        if !image_dependency_installed(&baseline, &dependency.name)
+            || !image_dependency_installed(status, &dependency.name)
+        {
+            return Err(format!("extension requires {} from the system image; {UPDATE_HINT}", dependency.name));
+        }
+    }
+    Ok(())
+}
+
+fn image_dependency_installed(status: &str, name: &str) -> bool {
+    status.split("\n\n").filter_map(|stanza| parse_control(stanza.as_bytes()).ok()).any(|fields| {
+        fields.get("Package").is_some_and(|value| value == name)
+            && fields.get("Status").is_some_and(|state| state.split_whitespace().last() == Some("installed"))
+    })
+}
+
+/// Keep the solver's installed package inventory, but give download-only its
+/// own writable database. An offline root also suppresses target postinsts.
+pub(crate) fn prepare_download_root(root: &Path, status: &str) -> Result<(), String> {
+    let database = root.join(STATUS.trim_start_matches('/'));
+    crate::sys::atomic_write(&database, status.as_bytes(), 0o600)?;
+    let info = root.join("var/lib/opkg/info");
+    fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    // opkg loads file lists before solving even in download-only mode. The
+    // precheck needs the inventory for dependency resolution, without scripts
+    // or file lists from the live installation.
+    for name in status.lines().filter_map(|line| line.strip_prefix("Package: ")) {
+        if name.is_empty() || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'+' | b'.' | b'-')
+        }) {
+            return Err(format!("invalid package name in opkg status: {name:?}"));
+        }
+        fs::File::create(info.join(format!("{name}.list"))).map_err(|e| e.to_string())?;
+    }
+    for path in [crate::paths::OPKG_CONF_DIR, crate::paths::OPKG_LISTS, "/run/onekvm/opkg-gpg"] {
+        let link = root.join(path.trim_start_matches('/'));
+        fs::create_dir_all(link.parent().expect("absolute opkg path")).map_err(|e| e.to_string())?;
+        symlink(path, link).map_err(|e| format!("share opkg configuration at {path}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn image_packages() -> Result<BTreeSet<String>, String> {
@@ -177,6 +258,57 @@ mod tests {
         assert!(protected_packages("").is_err());
         assert!(protected_packages("not a control file").is_err());
         assert!(protected_packages("Status: install ok installed").is_err());
+    }
+
+    #[test]
+    fn image_only_dependencies_are_protected_even_on_older_images() {
+        let protected = protected_packages(
+            "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n",
+        ).unwrap();
+        for name in IMAGE_ONLY_DEPENDENCIES {
+            assert!(protected.contains(*name));
+        }
+        let protected = protected_packages(
+            "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\nPackage: libglib-2.0-0\nVersion: 1\nArchitecture: all\nStatus: install ok unpacked\n",
+        ).unwrap();
+        assert!(protected.contains("libglib-2.0-0"));
+        assert!(!image_dependency_installed(
+            "Package: libglib-2.0-0\nVersion: 1\nArchitecture: all\nStatus: install ok unpacked\n",
+            "libglib-2.0-0",
+        ));
+        assert!(!image_dependency_installed(
+            "Package: third-party\nVersion: 1\nArchitecture: all\nProvides: libmosquitto1\nStatus: install ok installed\n",
+            "libmosquitto1",
+        ));
+    }
+
+    #[test]
+    fn an_unpacked_system_package_or_pending_install_stops_before_download() {
+        let root = std::env::temp_dir().join(format!("onekvm-opkg-dirty-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let status = root.join("status");
+        let unpacked = "Package: libglib-2.0-0\nVersion: 1\nArchitecture: all\nStatus: install ok unpacked\n\n";
+        let pending = "Package: onekvm-extension-rtsp\nVersion: 1\nArchitecture: all\nStatus: install prefer not-installed\n\n";
+        for (original, error) in [
+            (format!("{pending}{unpacked}"), "pending install record for onekvm-extension-rtsp"),
+            (unpacked.into(), "libglib-2.0-0 is unpacked"),
+        ] {
+            fs::write(&status, &original).unwrap();
+            assert!(read_install_status(&status).unwrap_err().contains(error));
+            assert_eq!(fs::read_to_string(&status).unwrap(), original);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_database_is_a_copy_with_the_original_feed_paths() {
+        let root = std::env::temp_dir().join(format!("onekvm-opkg-copy-{}", std::process::id()));
+        let status = "Package: libglib-2.0-0\nStatus: install ok unpacked\n\n";
+        prepare_download_root(&root, status).unwrap();
+        assert_eq!(fs::read_to_string(root.join("var/lib/opkg/status")).unwrap(), status);
+        assert_eq!(fs::read_link(root.join("etc/opkg")).unwrap(), Path::new(crate::paths::OPKG_CONF_DIR));
+        assert_eq!(fs::read_link(root.join(crate::paths::OPKG_LISTS.trim_start_matches('/'))).unwrap(), Path::new(crate::paths::OPKG_LISTS));
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture(

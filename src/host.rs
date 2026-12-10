@@ -187,10 +187,14 @@ pub fn apply(
                 if crate::runtime_identity::is_managed(&extension.manifest) {
                     prepare_runtime(&extension)?;
                 }
+                start_image_backend(&extension.manifest)?;
             }
             stop_helper(id)?;
             stop_legacy(id)?;
             if event == "disable" {
+                if let Some(unit) = image_backend(&extension.manifest) {
+                    stop_systemd_unit(unit)?;
+                }
                 crate::runtime_image::stop(&extension)?;
             }
             return Ok(Value::Null);
@@ -1301,7 +1305,12 @@ fn reconcile_one(host: &Host, id: &str, state: &PluginState) -> Result<(), Strin
         if state.enabled {
             prepare_enabled_extension(&extension)?;
         }
-        cleanup_disabled_controller(id)
+        cleanup_disabled_controller(id)?;
+        if state.enabled && image_backend(&extension.manifest).is_some() {
+            prepare_runtime(&extension)?;
+            start_image_backend(&extension.manifest)?;
+        }
+        Ok(())
     }
 }
 
@@ -1803,6 +1812,22 @@ pub fn declared_service_units(manifest: &Manifest) -> Vec<String> {
         }
     }
     units
+}
+
+// The privileged Samba manager belongs to the image. Never start a unit
+// installed by a locally uploaded extension or an optional companion.
+fn image_backend(manifest: &Manifest) -> Option<&'static str> {
+    const SAMBA: &str = "onekvm-samba-manager.service";
+    (manifest.id == "samba"
+        && manifest.services.iter().any(|service| service.unit == SAMBA))
+        .then_some(SAMBA)
+}
+
+fn start_image_backend(manifest: &Manifest) -> Result<(), String> {
+    if let Some(unit) = image_backend(manifest) {
+        unit_action("start", unit)?;
+    }
+    Ok(())
 }
 
 pub fn stop_declared_service_units(manifest: &Manifest, disable: bool) -> Result<(), String> {

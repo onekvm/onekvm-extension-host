@@ -587,6 +587,7 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
     crate::feed::refresh_if_stale()?;
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
+        let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
         fs::create_dir_all(paths::OPKG_CACHE).map_err(|e| e.to_string())?;
         if size_bytes > paths::MAX_LOCAL_IPK {
             require_feed_space(paths::OPKG_CACHE, size_bytes)?;
@@ -604,11 +605,11 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
             crate::feed_mirrors::download(|| {
                 reset_directory(&cache)?;
                 reset_directory(&tmp)?;
-                run_opkg_progress(
+                download_with_opkg(
                     &tmp,
                     &cache,
+                    &opkg_status,
                     &["--download-only", "install", package_name],
-                    "download",
                     size_bytes,
                 )
             })?;
@@ -622,6 +623,7 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
             );
             log_install_message("Verifying downloaded package and manifest");
             let info = inspect_cached_extension(&cache, package_name)?;
+            crate::package_policy::validate_image_dependencies(&info, &opkg_status)?;
             if info.manifest.runtime_image.is_some() {
                 let rollback_bytes = crate::transaction::snapshot_payload_size(&info.manifest.id)?;
                 // Cache and transaction data live on /data. The download is
@@ -686,7 +688,29 @@ fn inspect_cached_extension(cache: &Path, package_name: &str) -> Result<PackageI
     Err(format!("reject extension package: {last_err}"))
 }
 
-pub(crate) fn run_opkg_progress(
+fn download_with_opkg(
+    tmp: &Path,
+    cache: &Path,
+    status: &str,
+    args: &[&str],
+    total_bytes: u64,
+) -> Result<(), String> {
+    let root = unique_temp_dir("/run/onekvm", "opkg-download-")?;
+    let result = (|| {
+        crate::package_policy::prepare_download_root(&root, status)?;
+        let mut options = vec![
+            "--offline-root",
+            root.to_str().ok_or("invalid opkg download path")?,
+            "--host-cache-dir",
+        ];
+        options.extend_from_slice(args);
+        run_opkg_progress(tmp, cache, &options, "download", total_bytes)
+    })();
+    let _ = fs::remove_dir_all(&root);
+    result
+}
+
+fn run_opkg_progress(
     tmp: &Path,
     cache: &Path,
     args: &[&str],
@@ -1014,6 +1038,8 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
 }
 
 fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_after_install: Option<bool>) -> Result<(), String> {
+    let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
+    crate::package_policy::validate_image_dependencies(info, &opkg_status)?;
     let cache = unique_temp_dir(paths::OPKG_CACHE, "local-cache-")?;
     let tmp = unique_temp_dir(paths::OPKG_CACHE, "local-tmp-")?;
     let result = (|| {
@@ -1025,7 +1051,7 @@ fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_
             crate::feed_mirrors::download(|| {
                 reset_directory(&cache)?;
                 reset_directory(&tmp)?;
-                run_opkg_progress(&tmp, &cache, &download, "download", 0)
+                download_with_opkg(&tmp, &cache, &opkg_status, &download, 0)
             })?;
         }
         let arguments =
