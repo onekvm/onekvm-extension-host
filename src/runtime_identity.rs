@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::{manifest::Manifest, paths, state, sys};
 
 pub const PACKAGE_CAPABILITY: &str = "onekvm-extension-dedicated-account";
+pub const IPC_PACKAGE_CAPABILITY: &str = "onekvm-extension-dedicated-ipc";
 const REGISTRY: &str = "/data/pkg-state/extension-accounts";
 const FIRST_SYSTEM_ID: u32 = 600;
 const LAST_SYSTEM_ID: u32 = 699;
