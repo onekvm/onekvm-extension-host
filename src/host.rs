@@ -184,6 +184,9 @@ pub fn apply(
         if extension.manifest.methods.has_commands() {
             if state.enabled && matches!(event, "enable" | "reconcile" | "config_changed") {
                 prepare_enabled_extension(&extension)?;
+                if crate::runtime_identity::is_managed(&extension.manifest) {
+                    prepare_runtime(&extension)?;
+                }
             }
             stop_helper(id)?;
             stop_legacy(id)?;

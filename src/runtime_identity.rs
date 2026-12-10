@@ -19,7 +19,7 @@ const LAST_SYSTEM_ID: u32 = 699;
 const HOME: &str = "/nonexistent";
 const SHELL: &str = "/sbin/nologin";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Declaration {
     Dedicated,
@@ -29,10 +29,10 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.runtime_identity.is_some()
         && (manifest.api_version != 2
             || manifest.is_environment()
-            || manifest
-                .services
-                .iter()
-                .any(|service| !service.unit.is_empty())
+            || (manifest.services.iter().any(|service| !service.unit.is_empty())
+                && (!manifest.entrypoint.is_empty()
+                    || manifest.controller.is_some()
+                    || !manifest.methods.has_commands()))
             || manifest.permissions.iter().any(|permission| {
                 matches!(
                     permission.as_str(),
@@ -40,7 +40,7 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
                 )
             }))
     {
-        return Err("runtime_identity requires a host-managed unprivileged API v2 runtime".into());
+        return Err("runtime_identity requires an unprivileged API v2 entrypoint, controller or command helper".into());
     }
     Ok(())
 }
@@ -336,7 +336,76 @@ fn prepare_with_write(
         }
     }
     state::prepare_runtime_dirs_as(&manifest.id, target.0, target.1)?;
+    // Core runs as UID 0 with no DAC bypass. Give it access to routed
+    // sockets, including sockets created later, while keeping the private
+    // runtime GID on the directory and the settings file.
+    let dedicated = manifest.runtime_identity.is_some();
+    if manifest.routes.iter().any(|route| route.backend == "unix") {
+        set_core_access(&sockets, true, dedicated)?;
+    }
+    // Samba's root manager publishes its root-owned gateway mounts below
+    // app-data. Core needs to traverse the parent to serve virtual media.
+    if manifest.id == "samba" {
+        set_core_access(&data, false, dedicated)?;
+    }
     Ok(manifest.runtime_identity.map(|_| account))
+}
+
+fn core_acl(root_permissions: u16, group_permissions: u16, mask: u16) -> Vec<u8> {
+    // Linux POSIX ACL xattr version 2 and entries in canonical order.
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (0x01_u16, 7, u32::MAX),                 // ACL_USER_OBJ
+        (0x02, root_permissions, 0),            // ACL_USER
+        (0x04, group_permissions, u32::MAX),    // ACL_GROUP_OBJ
+        (0x10, mask, u32::MAX),                 // ACL_MASK
+        (0x20, 0, u32::MAX),                    // ACL_OTHER
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+fn edit_core_access(path: &Path, sockets: bool, apply: bool) -> io::Result<()> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let access = (c"system.posix_acl_access", core_acl(1, 5, 5));
+    let inherited = (c"system.posix_acl_default", core_acl(6, 0, 7));
+    for (name, acl) in std::iter::once(access).chain(sockets.then_some(inherited)) {
+        let fd = directory.as_raw_fd();
+        let mut existing = vec![0_u8; acl.len()];
+        let length = unsafe {
+            libc::fgetxattr(fd, name.as_ptr(), existing.as_mut_ptr().cast(), existing.len())
+        };
+        let result = if apply {
+            if length == acl.len() as isize && existing == acl {
+                continue;
+            }
+            unsafe { libc::fsetxattr(fd, name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) }
+        } else {
+            if length == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
+                continue;
+            }
+            // Remove only the ACL written by this host.
+            if length != acl.len() as isize || existing != acl {
+                continue;
+            }
+            unsafe { libc::fremovexattr(fd, name.as_ptr()) }
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn set_core_access(path: &Path, sockets: bool, apply: bool) -> Result<(), String> {
+    edit_core_access(path, sockets, apply)
+        .map_err(|e| format!("update Core access through {}: {e}", path.display()))
 }
 
 fn fd_path(file: &File) -> std::path::PathBuf {
@@ -467,6 +536,24 @@ mod tests {
     }
 
     #[test]
+    fn a_command_frontend_can_keep_its_packaged_backend_unit() {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "test-runtime",
+            "version": "1.0.0",
+            "api_version": 2,
+            "runtime_identity": "dedicated",
+            "services": [{"id": "backend", "unit": "onekvm-test-runtime-backend.service"}],
+            "methods": [{"name": "status", "command": ["bin/frontend"]}]
+        })).unwrap();
+        validate_manifest(&manifest).unwrap();
+        manifest.entrypoint = "bin/frontend".into();
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.entrypoint.clear();
+        manifest.permissions.push("host-root".into());
+        assert!(validate_manifest(&manifest).is_err());
+    }
+
+    #[test]
     fn migration_preserves_bytes_and_host_files_in_both_directions() {
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -510,6 +597,11 @@ mod tests {
         for (source, target) in [(legacy, dedicated), (dedicated, legacy)] {
             migrate(&data, source.0, target).unwrap();
             assert_eq!(fs::read(&state).unwrap(), b"paired fixture\0\xff");
+            let directory = fs::metadata(&data).unwrap();
+            assert_eq!(
+                (directory.uid(), directory.gid(), directory.mode() & 0o7777),
+                (target.0, target.1, 0o750)
+            );
             let info = fs::metadata(&state).unwrap();
             assert_eq!(
                 (info.uid(), info.gid(), info.mode() & 0o7777),
@@ -517,7 +609,51 @@ mod tests {
             );
             assert_eq!(fs::metadata(&host_file).unwrap().uid(), 0);
             assert_eq!(fs::metadata(&external).unwrap().uid(), legacy.0);
+            for (uid, can_read) in [(target.0, true), (source.0, false)] {
+                let status = Command::new("setpriv")
+                    .args(["--clear-groups", "--reuid", &uid.to_string(), "--regid", &uid.to_string()])
+                    .args(["test", "-r"])
+                    .arg(&state)
+                    .status()
+                    .unwrap();
+                assert_eq!(status.success(), can_read, "{uid}: {status}");
+            }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn routed_socket_acl_grants_only_core_and_runtime_access() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!("onekvm-route-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let sockets = root.join("sockets");
+        fs::create_dir(&sockets).unwrap();
+        fs::set_permissions(&sockets, fs::Permissions::from_mode(0o750)).unwrap();
+        set_owner(&File::open(&sockets).unwrap(), (698, 698)).unwrap();
+        set_core_access(&sockets, true, true).unwrap();
+        let socket = sockets.join("route.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let file = open_child(&File::open(&sockets).unwrap(), OsStr::new("route.sock")).unwrap();
+        set_owner(&file, (698, 698)).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).unwrap();
+
+        for (uid, can_connect) in [("0", true), ("698", true), ("498", false)] {
+            let status = Command::new("setpriv")
+                .args(["--clear-groups", "--reuid", uid, "--regid", uid])
+                .arg("--bounding-set=-dac_override,-dac_read_search")
+                .args(["python3", "-c", "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])"])
+                .arg(&socket)
+                .output()
+                .unwrap();
+            assert_eq!(status.status.success(), can_connect, "{uid}: {:?}", status);
+        }
+        set_core_access(&sockets, true, false).unwrap();
+        assert_eq!(fs::metadata(&sockets).unwrap().mode() & 0o7777, 0o750);
         fs::remove_dir_all(root).unwrap();
     }
 }

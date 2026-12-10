@@ -10,7 +10,9 @@ They are reserved across upgrades, remove, purge, and reinstall. The same
 identity applies to the entrypoint, controller, child services, command
 methods, and health checks, including packages with a runtime image. The
 existing permissions and broker capabilities still govern device and API
-access. Host-managed unprivileged runtimes can opt in.
+access. A command-only frontend can declare a separately packaged system
+service. The declaration changes the command helpers' account. The packaged
+unit sets its own identity and permissions.
 
 Keep persistent state under `ONEKVM_EXTENSION_DATA`. Put local control
 sockets under `ONEKVM_EXTENSION_SOCKET` and read host-generated settings
@@ -24,3 +26,9 @@ To roll back to a release using the shared account, install or select that
 release with a dedicated-account-capable host still installed. Activate it
 with that host before downgrading the host itself. The host migrates the
 data back to the shared account when it next prepares the rollback runtime.
+
+Dedicated app-data and runtime configuration use the private group. For
+declared Unix routes, the socket directory also grants the Core service
+access to route sockets through a POSIX ACL. Route sockets should use mode
+`0660`. A dedicated extension with Unix routes or a separately packaged
+systemd unit also depends on `onekvm-extension-dedicated-ipc`.
