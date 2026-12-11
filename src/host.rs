@@ -1306,16 +1306,34 @@ fn reconcile_one(host: &Host, id: &str, state: &PluginState) -> Result<(), Strin
         )
         .map(|_| ())
     } else {
-        if state.enabled {
-            prepare_enabled_extension(&extension)?;
-        }
-        cleanup_disabled_controller(id)?;
-        if state.enabled && extension.manifest.privileged_runtime.is_some() {
-            prepare_runtime(&extension)?;
-            crate::privileged_runtime::start(&extension.manifest)?;
-        }
-        Ok(())
+        reconcile_without_controller(
+            state.enabled,
+            extension.manifest.privileged_runtime.is_some(),
+            || prepare_enabled_extension(&extension),
+            || {
+                prepare_runtime(&extension)?;
+                crate::privileged_runtime::start(&extension.manifest)
+            },
+            || cleanup_disabled_controller(id),
+        )
     }
+}
+
+fn reconcile_without_controller(
+    enabled: bool,
+    privileged: bool,
+    prepare: impl FnOnce() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if enabled {
+        prepare()?;
+        if privileged {
+            // Disabled cleanup also stops the privileged units.
+            return start();
+        }
+    }
+    cleanup()
 }
 
 // Controller actions can only supervise processes inside the per-extension
@@ -2087,6 +2105,27 @@ pub fn repair_permissions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconcile_keeps_enabled_privileged_runtime_out_of_disabled_cleanup() {
+        use std::cell::RefCell;
+
+        for (enabled, privileged, expected) in [
+            (true, true, ["prepare", "start"].as_slice()),
+            (true, false, ["prepare", "cleanup"].as_slice()),
+            (false, true, ["cleanup"].as_slice()),
+        ] {
+            let actions = RefCell::new(Vec::new());
+            let record = |action| {
+                actions.borrow_mut().push(action);
+                Ok(())
+            };
+            reconcile_without_controller(
+                enabled, privileged, || record("prepare"), || record("start"), || record("cleanup"),
+            ).unwrap();
+            assert_eq!(*actions.borrow(), expected);
+        }
+    }
 
     #[test]
     fn marketplace_updates_require_a_newer_installable_package() {

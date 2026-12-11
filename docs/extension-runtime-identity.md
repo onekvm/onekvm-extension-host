@@ -41,6 +41,11 @@ Unix route is removed.
 A dedicated extension with Unix routes or a separately packaged
 systemd unit also depends on `onekvm-extension-dedicated-ipc`.
 
+Core runs as UID 0 and can read Samba's root-owned `0600` credential files by
+owner permissions, even with its DAC capabilities removed. The previous ACL
+layout had the same access. Samba's private directories are separate from the
+gateway tree. They deny access to the shared and dedicated extension accounts.
+
 ## Run the identity tests
 
 Run the migration and DAC tests in a user namespace with subordinate UID and

@@ -198,15 +198,18 @@ pub fn quarantine_units(
     // Reload host-written definitions before stopping services. Previously
     // loaded unit directives (including stop hooks) must not invoke drifted files.
     for unit in [MANAGER, SMBD] {
-        remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
+        remove_generated_unit(layout, &layout.units.join(format!("{unit}.d")))?;
         let path = layout.units.join(unit);
         if is_mask(&path) {
             continue;
         }
-        remove_owned_path(&path)?;
-        sys::atomic_write(&path, b"[Service]\nExecStart=/bin/false\n", 0o644)?;
+        let neutral = b"[Service]\nExecStart=/bin/false\n";
+        if !unit_matches(&path, neutral) {
+            remove_generated_unit(layout, &path)?;
+            write_generated_unit(layout, &path, neutral)?;
+        }
     }
-    run("/bin/systemctl", &["daemon-reload".into()])
+    reload_generated_units(layout, run)
 }
 
 fn read_record(layout: &Layout) -> Result<Runtime, String> {
@@ -457,13 +460,55 @@ fn apply_layout(
         if is_mask(&path) {
             continue;
         }
-        if !crate::feed_keys::root_owned_source(&path)
-            || fs::read(&path).ok().as_deref() != Some(&bytes)
-        {
-            sys::atomic_write(&path, &bytes, 0o644)?;
-        }
+        write_generated_unit(layout, &path, &bytes)?;
     }
-    run("/bin/systemctl", &["daemon-reload".into()])
+    reload_generated_units(layout, run)
+}
+
+fn unit_matches(path: &Path, bytes: &[u8]) -> bool {
+    crate::feed_keys::root_owned_source(path) && fs::read(path).ok().as_deref() == Some(bytes)
+}
+
+fn reload_marker(layout: &Layout) -> PathBuf {
+    layout.units.join(".onekvm-samba-reload-pending")
+}
+
+fn require_unit_reload(layout: &Layout) -> Result<(), String> {
+    let marker = reload_marker(layout);
+    if !marker.exists() {
+        sys::atomic_write(&marker, b"1\n", 0o600)?;
+    }
+    Ok(())
+}
+
+fn write_generated_unit(layout: &Layout, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !unit_matches(path, bytes) {
+        require_unit_reload(layout)?;
+        sys::atomic_write(path, bytes, 0o644)?;
+    }
+    Ok(())
+}
+
+fn remove_generated_unit(layout: &Layout, path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => require_unit_reload(layout).and_then(|()| remove_owned_path(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
+    }
+}
+
+fn reload_generated_units(
+    layout: &Layout,
+    run: impl FnOnce(&str, &[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    // A failed reload or interrupted update can leave changed unit files on
+    // disk that systemd has not read yet. Keep that work pending until success.
+    let marker = reload_marker(layout);
+    if marker.exists() {
+        run("/bin/systemctl", &["daemon-reload".into()])?;
+        remove_owned_path(&marker)?;
+    }
+    Ok(())
 }
 
 fn verify_samba_group() -> Result<(), String> {
@@ -510,8 +555,25 @@ pub fn start(manifest: &Manifest) -> Result<(), String> {
     let runtime = read_record(&layout)?;
     // /run is empty after reboot. Recreate the declarations and units before
     // starting the manager, which in turn starts smbd when a share is enabled.
-    apply_layout(&layout, &runtime, sys::run, verify_samba_group)?;
-    crate::sandbox::unit_action("start", MANAGER)
+    prepare_and_start_manager(
+        &layout, &runtime, sys::run, verify_samba_group, is_running,
+        || crate::sandbox::unit_action("start", MANAGER),
+    )
+}
+
+fn prepare_and_start_manager(
+    layout: &Layout,
+    runtime: &Runtime,
+    run: impl Fn(&str, &[String]) -> Result<(), String>,
+    verify_group: impl FnOnce() -> Result<(), String>,
+    active: impl FnOnce() -> bool,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    apply_layout(layout, runtime, run, verify_group)?;
+    if !active() {
+        start()?;
+    }
+    Ok(())
 }
 
 pub fn is_running() -> bool {
@@ -571,14 +633,14 @@ pub(crate) fn clear_layout(
     for unit in [MANAGER, SMBD] {
         let path = layout.units.join(unit);
         if !is_mask(&path) {
-            remove_owned_path(&path)?;
+            remove_generated_unit(layout, &path)?;
         }
-        remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
+        remove_generated_unit(layout, &layout.units.join(format!("{unit}.d")))?;
     }
     for path in [&layout.volatile, &layout.state, &layout.payload] {
         remove_owned_path(path)?;
     }
-    run("/bin/systemctl", &["daemon-reload".into()])?;
+    reload_generated_units(layout, run)?;
     match fs::remove_file(&layout.record) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -934,6 +996,66 @@ mod tests {
         assert!(fs::symlink_metadata(&layout.payload).is_err());
         assert!(!unit.exists());
         assert_eq!(fs::read(outside).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn repeated_prepare_does_not_reload_or_restart_an_active_manager() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = Fixture::new("runtime-idempotent");
+        let layout = Layout {
+            payload: dir.0.join("payload"), record: dir.0.join("record"),
+            state: dir.0.join("state"), volatile: dir.0.join("run"), units: dir.0.join("units"),
+        };
+        let runtime = inspect(&fixture(&dir.0, None, None)).unwrap();
+        for (relative, mode) in FILES {
+            let path = layout.payload.join(relative);
+            fs::DirBuilder::new().recursive(true).mode(0o755).create(path.parent().unwrap()).unwrap();
+            sys::atomic_write(&path, &data(relative), mode).unwrap();
+        }
+        let actions = std::cell::RefCell::new(Vec::new());
+        let active = std::cell::Cell::new(false);
+        let fail_reload = std::cell::Cell::new(false);
+        let ensure = || prepare_and_start_manager(
+            &layout,
+            &runtime,
+            |program, args| {
+                if program == "/bin/systemctl" {
+                    assert_eq!(args, ["daemon-reload"]);
+                    actions.borrow_mut().push("reload");
+                    if fail_reload.get() {
+                        return Err("reload failed".into());
+                    }
+                }
+                Ok(())
+            },
+            || Ok(()),
+            || active.get(),
+            || {
+                actions.borrow_mut().push("start");
+                active.set(true);
+                Ok(())
+            },
+        );
+        ensure().unwrap();
+        let manager = layout.units.join(MANAGER);
+        let inode = fs::metadata(&manager).unwrap().ino();
+        ensure().unwrap();
+        assert_eq!(fs::metadata(&manager).unwrap().ino(), inode);
+        assert_eq!(*actions.borrow(), ["reload", "start"]);
+
+        fs::write(&manager, b"different file").unwrap();
+        fail_reload.set(true);
+        ensure().unwrap_err();
+        assert!(reload_marker(&layout).exists());
+        let inode = fs::metadata(&manager).unwrap().ino();
+        fail_reload.set(false);
+        ensure().unwrap();
+        assert_eq!(fs::metadata(&manager).unwrap().ino(), inode);
+        assert!(!reload_marker(&layout).exists());
+        ensure().unwrap();
+        assert_eq!(*actions.borrow(), ["reload", "start", "reload", "reload"]);
     }
 
     #[test]
