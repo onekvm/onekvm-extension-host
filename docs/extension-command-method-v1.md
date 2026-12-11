@@ -53,8 +53,9 @@ already completed the request.
 
 ## Installation progress
 
-If the manager lock is held, `install_package` returns Busy before starting a
-job, including when the request sets `"wait":false`.
+While another operation holds the manager lock, `install_package` and
+`remove_package` return Busy, including removal with `"delete_data":true`.
+Installation acquires the lock before starting a job, even with `"wait":false`.
 
 The privileged marketplace `install_progress` response includes `log` (UTF-8
 text) and `log_truncated` alongside the existing phase and percentage fields.

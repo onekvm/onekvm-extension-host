@@ -92,13 +92,37 @@ fn with_manager_lock_path<T>(f: impl FnOnce(&Path) -> T) -> T {
 
 #[cfg(test)]
 pub(crate) fn with_test_manager_flock(f: impl FnOnce(&File)) {
+    with_test_manager_lock_file(|lock| {
+        try_flock(lock.as_raw_fd(), libc::LOCK_NB).unwrap();
+        f(lock);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_manager_lock_file(f: impl FnOnce(&File)) {
     let lock = tempfile_in(&std::env::temp_dir()).unwrap();
-    try_flock(lock.file.as_raw_fd(), libc::LOCK_NB).unwrap();
     TEST_MANAGER_LOCK_PATH.with(|path| {
         path.replace(Some(lock.path.clone()));
         f(&lock.file);
         path.replace(None);
     });
+}
+
+#[cfg(test)]
+pub(crate) fn assert_flock_released(fd: RawFd, name: &str) {
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    // A concurrent fork can keep the old CLOEXEC descriptor open until exec.
+    loop {
+        match try_flock(fd, libc::LOCK_NB) {
+            Ok(()) => return,
+            Err(ManagerLockError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(ManagerLockError::Busy) => panic!("{name} was still held after {TIMEOUT:?}"),
+            Err(error) => panic!("could not reacquire {name}: {error:?}"),
+        }
+    }
 }
 
 pub fn manager_fd() -> RawFd {
@@ -706,7 +730,7 @@ mod tests {
         drop(lock);
         assert!(matches!(manager_lock(path, libc::LOCK_NB), Err(ManagerLockError::Busy)));
         std::thread::scope(|scope| scope.spawn(run).join().unwrap().unwrap());
-        assert!(manager_lock(path, libc::LOCK_NB).is_ok());
+        assert_flock_released(fixture.file.as_raw_fd(), "inherited manager lock");
     }
 
     #[test]

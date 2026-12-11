@@ -508,7 +508,9 @@ pub(crate) fn install_job_active() -> bool {
 pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
     let package_name = resolve_extension_package(name)?;
     crate::network_policy::require("extensions")?;
-    start_install_job(&package_name, size_bytes, enable_after_install)?;
+    start_install_job(&package_name, size_bytes, move |package| {
+        install_package_job(package, size_bytes, enable_after_install)
+    })?;
     if wait {
         join_install_job()
     } else {
@@ -516,7 +518,11 @@ pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, ena
     }
 }
 
-fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
+fn start_install_job(
+    package_name: &str,
+    size_bytes: u64,
+    install: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let mut job = job_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -530,9 +536,7 @@ fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: 
     // A marketplace request already owns the flock. Keep that same lock in
     // the install thread, including after an asynchronous reply.
     let package = package_name.to_owned();
-    let run = sys::inherit_manager_lock(move || {
-        install_package_job(&package, size_bytes, enable_after_install)
-    })?;
+    let run = sys::inherit_manager_lock(move || install(&package))?;
     {
         let mut progress = lock_progress();
         if progress.active {
@@ -1337,6 +1341,36 @@ mod tests {
     use super::{
         download_percent, parse_content_length, parse_output_percent, validate_local_upload_path,
     };
+
+    #[test]
+    fn async_install_retains_the_manager_lock_after_start_returns() {
+        use crate::sys;
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        sys::with_test_manager_lock_file(|lock| {
+            let (entered, worker) = mpsc::channel();
+            let (finish, resume) = mpsc::channel();
+            sys::try_with_inventory_lock(|| {
+                super::start_install_job("onekvm-extension-test", 0, move |_| {
+                    entered.send(sys::manager_fd()).unwrap();
+                    resume
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|err| err.to_string())
+                })
+            })
+            .unwrap();
+
+            let worker_fd = worker.recv_timeout(Duration::from_secs(5)).unwrap();
+            let concurrent_request = sys::try_with_inventory_lock(|| Ok(()));
+            finish.send(()).unwrap();
+            super::join_install_job().unwrap();
+            assert!(worker_fd >= 0, "async install worker lost the manager lock descriptor");
+            assert_eq!(concurrent_request, Err(sys::BUSY.into()));
+            sys::assert_flock_released(lock.as_raw_fd(), "async install manager lock");
+        });
+    }
 
     #[test]
     fn install_and_remove_commit_their_support_bookkeeping() {

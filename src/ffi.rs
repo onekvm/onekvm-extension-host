@@ -162,6 +162,21 @@ pub unsafe extern "C" fn onekvm_host_invoke(
     response: *mut *mut c_char,
     err: *mut *mut c_char,
 ) -> c_int {
+    invoke(
+        host, id, method, request, response, err,
+        |host, id, method, request| host::apply(host, id, 0, "invoke", "invoke", &[], method, request),
+    )
+}
+
+fn invoke(
+    host: *mut c_void,
+    id: *const c_char,
+    method: *const c_char,
+    request: *const c_char,
+    response: *mut *mut c_char,
+    err: *mut *mut c_char,
+    apply: impl FnOnce(&Host, &str, &str, Option<Value>) -> Result<Value, String>,
+) -> c_int {
     let invoke = || {
         let host = host_ref(host)?;
         let raw = cstr(request)?;
@@ -173,16 +188,7 @@ pub unsafe extern "C" fn onekvm_host_invoke(
                     .map_err(|_| "public method request is not valid JSON".to_string())?,
             )
         };
-        let value = host::apply(
-            host,
-            cstr(id)?,
-            0,
-            "invoke",
-            "invoke",
-            &[],
-            cstr(method)?,
-            request,
-        )?;
+        let value = apply(host, cstr(id)?, cstr(method)?, request)?;
         Ok(if value.is_null() {
             "null".to_owned()
         } else {
@@ -349,6 +355,36 @@ mod tests {
                 }
                 drop(done);
             });
+        });
+    }
+
+    #[test]
+    fn marketplace_ffi_returns_install_progress_with_the_manager_lock_held() {
+        sys::with_test_manager_flock(|_| {
+            let mut host = Host::new();
+            let mut response = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            let status = invoke(
+                (&mut host as *mut Host).cast(),
+                c"plugin-marketplace".as_ptr(),
+                c"install_progress".as_ptr(),
+                c"null".as_ptr(),
+                &mut response,
+                &mut error,
+                |_, id, method, request| {
+                    assert_eq!(
+                        (id, method, request),
+                        ("plugin-marketplace", "install_progress", Some(Value::Null)),
+                    );
+                    Ok(crate::install::install_progress())
+                },
+            );
+            let response = (!response.is_null()).then(|| unsafe { CString::from_raw(response) });
+            let error = (!error.is_null()).then(|| unsafe { CString::from_raw(error) });
+            assert_eq!((status, error), (0, None));
+            let progress: Value = serde_json::from_slice(response.unwrap().as_bytes()).unwrap();
+            assert!(progress["active"].is_boolean());
+            assert!(progress["phase"].is_string());
         });
     }
 }

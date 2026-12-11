@@ -257,9 +257,10 @@ their dependencies. After 30 seconds it lets the current opkg removal finish
 and defers further removals to the next install or uninstall. An extension
 package operation may have to wait for a slow package script to finish.
 If a support package script hangs, state-changing D-Bus and FFI requests return
-Busy, and state-changing CLI commands wait for the lock. After the script exits
-or an administrator restarts the device, the next install or uninstall resumes
-pending support cleanup.
+Busy. CLI package transactions wait for the lock. If a CLI install needs to
+refresh package feeds first, the refresh step returns Busy if the lock is held.
+After the script exits or an administrator restarts the device, the next
+install or uninstall resumes pending support cleanup.
 Startup recovery retries interrupted extension transactions while the host
 serves requests.
 

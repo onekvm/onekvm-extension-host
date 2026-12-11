@@ -2007,10 +2007,7 @@ mod tests {
             -1
         );
         drop(first);
-        assert_eq!(
-            unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        sys::assert_flock_released(second.as_raw_fd(), "transaction payload lock");
         drop(second);
         fs::remove_dir_all(root).unwrap();
     }
