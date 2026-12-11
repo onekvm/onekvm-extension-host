@@ -259,8 +259,13 @@ pub struct InstallPlan {
 }
 
 pub(crate) fn offline_config(config: &Path, lists: &Path, cache: &Path) -> Result<(), String> {
+    let architectures = crate::sys::opkg_output(&["print-architecture"])?;
+    offline_config_with_architectures(config, lists, cache, &String::from_utf8_lossy(&architectures))
+}
+
+pub(crate) fn offline_config_with_architectures(config: &Path, lists: &Path, cache: &Path, architectures: &str) -> Result<(), String> {
     let mut conf = format!("dest root /\noption info_dir {INFO}\noption status_file {STATUS}\noption lists_dir {}\noption cache_dir {}\n", lists.display(), cache.display());
-    for line in String::from_utf8_lossy(&crate::sys::opkg_output(&["print-architecture"])?).lines() {
+    for line in architectures.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() == 3 && fields[0] == "arch" {
             conf.push_str(&format!("arch {} {}\n", fields[1], fields[2]));

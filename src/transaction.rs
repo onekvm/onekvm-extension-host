@@ -11,14 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 const ROOT: &str = "/data/pkg-state/extensions/transactions";
 use crate::package_policy::{INFO, STATUS};
 
 #[derive(Clone)]
-struct Layout {
+pub(crate) struct Layout {
     root: PathBuf,
     apps: PathBuf,
     data: PathBuf,
@@ -60,7 +61,11 @@ pub struct Snapshot {
     #[serde(default)]
     install_candidates: BTreeSet<String>,
     #[serde(default)]
-    removal_database: Option<PackageDatabase>,
+    database: Option<PackageDatabase>,
+    #[serde(default)]
+    removal: bool,
+    #[serde(default)]
+    installed_support: SupportPackages,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,17 +87,89 @@ impl PackageDatabase {
         })
     }
 
-    fn support_path(&self, id: &str) -> PathBuf {
-        self.directory.join("onekvm-extension-support").join(format!("{id}.json"))
+    fn support_path(&self) -> PathBuf {
+        self.directory.join("onekvm-extension-support/managed-v1")
     }
+}
+
+type SupportPackages = BTreeMap<String, PackageIdentity>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PackageIdentity {
+    version: String,
+    installed_time: String,
+    status: String,
+    auto_installed: Option<String>,
+    // opkg can reinstall the same version within one Installed-Time tick.
+    list_inode: u64,
+    list_changed: (i64, i64),
+}
+
+impl PackageIdentity {
+    fn read(layout: &Layout, name: &str, fields: &BTreeMap<String, String>) -> Option<Self> {
+        crate::ipk::validate_dep_name(name).ok()?;
+        if fields.contains_key("X-OneKVM-Extension-Manifest") || name == privileged_runtime::PACKAGE {
+            return None;
+        }
+        let list = fs::symlink_metadata(layout.info.join(format!("{name}.list"))).ok()?;
+        if !list.is_file() {
+            return None;
+        }
+        Some(Self {
+            version: fields.get("Version")?.clone(),
+            installed_time: fields.get("Installed-Time")?.clone(),
+            status: fields.get("Status")?.clone(),
+            auto_installed: fields.get("Auto-Installed").cloned(),
+            list_inode: list.ino(),
+            list_changed: (list.ctime(), list.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManagedPackage {
+    identity: PackageIdentity,
+    owner: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupportLedger {
+    database: PackageDatabase,
+    packages: BTreeMap<String, ManagedPackage>,
+}
+
+impl SupportLedger {
+    fn read(database: PackageDatabase) -> Result<Self, String> {
+        if let Some(value) = read_optional(&database.support_path())? {
+            let ledger: Self = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+            if ledger.database == database {
+                return Ok(ledger);
+            }
+        }
+        Ok(Self { database, packages: BTreeMap::new() })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let data = serde_json::to_vec(self).map_err(|err| err.to_string())?;
+        sys::atomic_write(&self.database.support_path(), &data, 0o600)
+    }
+}
+
+// Read old recovery journals, but do not adopt their name-only claims.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum InstallPackages {
+    Identified(SupportPackages),
+    Legacy(BTreeSet<String>),
 }
 
 // The marker is written after frontend changes succeed. Once present, recovery
 // finishes support bookkeeping without restoring an uninstalled frontend.
 #[derive(Serialize, Deserialize)]
 enum SupportCommit {
-    Install { database: PackageDatabase, packages: BTreeSet<String> },
+    Install { database: PackageDatabase, packages: InstallPackages },
     Remove { database: PackageDatabase },
+    Rollback { database: PackageDatabase, packages: SupportPackages },
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
@@ -290,13 +367,14 @@ impl Snapshot {
             .filter(|part| packages.contains(package_name(part)))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let (install_candidates, removal_database) = match operation {
+        let removal = matches!(operation, Operation::Remove);
+        let (install_candidates, database) = match operation {
             Operation::Install(candidates) => {
                 let before: BTreeSet<_> = full_status.split("\n\n").map(package_name).collect();
                 let candidates = candidates.into_iter()
                     .filter(|name| !before.contains(name.as_str()) && !packages.contains(name))
                     .collect();
-                (candidates, None)
+                (candidates, Some(PackageDatabase::open(&layout)?))
             }
             Operation::Remove => (BTreeSet::new(), Some(PackageDatabase::open(&layout)?)),
             Operation::Change => (BTreeSet::new(), None),
@@ -312,7 +390,9 @@ impl Snapshot {
             full_status: Some(full_status),
             privileged,
             install_candidates,
-            removal_database,
+            database,
+            removal,
+            installed_support: SupportPackages::new(),
         };
         if let Err(error) = snapshot.save() {
             let _ = crate::install::remove_extension_tree(&snapshot.directory());
@@ -385,45 +465,62 @@ impl Snapshot {
         self.prepared = true;
         self.save()
     }
-    pub fn commit(&self) -> Result<(), String> {
-        self.commit_with(None)
-    }
-
-    pub fn commit_install(&self) -> Result<(), String> {
-        self.commit_with(self.install_support_commit()?)
-    }
-
-    fn install_support_commit(&self) -> Result<Option<SupportCommit>, String> {
+    /// Record the opkg result while the package transaction still holds the
+    /// manager lock. Recovery never adopts identities from a later boot.
+    pub fn remember_installed_support(&mut self) -> Result<(), String> {
         if self.install_candidates.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
-        let database = PackageDatabase::open(&self.layout)?;
         let status = fs::read_to_string(&self.layout.status).map_err(|err| err.to_string())?;
         let owned = owned_packages(&status, &self.id, &self.layout);
         let installed = present_packages(&status)?;
-        let packages = self.install_candidates.iter().filter(|name| {
-            !owned.contains(*name) && installed.get(*name).is_some_and(|fields| {
-                !fields.contains_key("X-OneKVM-Extension-Manifest")
+        self.installed_support = self.install_candidates.iter()
+            .filter(|name| !owned.contains(*name))
+            .filter_map(|name| {
+                let identity = PackageIdentity::read(&self.layout, name, installed.get(name)?)?;
+                Some((name.clone(), identity))
             })
-        }).cloned().collect();
-        Ok(Some(SupportCommit::Install { database, packages }))
+            .collect();
+        self.save()
     }
 
-    pub fn commit_removal(&self) -> Result<(), String> {
-        let database = self.removal_database.clone().ok_or("missing opkg removal scope")?;
-        self.commit_with(Some(SupportCommit::Remove { database }))
+    // The journal's operation determines bookkeeping. A caller cannot commit
+    // an install or uninstall while accidentally selecting a generic commit.
+    pub fn commit(&self) -> Result<(), String> {
+        let action = if self.removal {
+            Some(SupportCommit::Remove { database: self.support_database()? })
+        } else if self.installed_support.is_empty() {
+            None
+        } else {
+            Some(SupportCommit::Install {
+                database: self.support_database()?,
+                packages: InstallPackages::Identified(self.installed_support.clone()),
+            })
+        };
+        self.commit_with(action, !self.removal)?;
+        if self.removal {
+            retry_committed(&self.layout, None);
+            retry_support_cleanup(&self.layout);
+        }
+        Ok(())
     }
 
-    fn commit_with(&self, action: Option<SupportCommit>) -> Result<(), String> {
+    fn support_database(&self) -> Result<PackageDatabase, String> {
+        self.database.clone().ok_or_else(|| "missing opkg support scope".into())
+    }
+
+    fn commit_with(&self, action: Option<SupportCommit>, finalize: bool) -> Result<(), String> {
         let _lock = self.payload_lock()?;
-        // Mark committed before cleanup: a cleanup failure must never undo a
-        // healthy upgrade on the next invocation.
         let directory = self.directory();
         let has_support_action = action.is_some();
         write_commit_marker(&directory, action)?;
         let notified = (self.layout.notify)();
         match enqueue_committed(&self.layout, &self.id, &directory) {
-            Ok(_) if has_support_action => retry_committed(&self.layout, Some(&self.id)),
+            Ok(_) if has_support_action => {
+                if finalize {
+                    retry_committed(&self.layout, Some(&self.id));
+                }
+            }
             Ok(pending) => {
                 if let Err(error) = crate::install::remove_extension_tree(&pending) {
                     report_pending(&pending, &error.to_string());
@@ -433,28 +530,48 @@ impl Snapshot {
         }
         notified
     }
+
     pub fn rollback(&self, restart: bool) -> Result<(), String> {
         self.rollback_with(
+            restart,
             || self.stop_for_rollback(),
             || self.restore_payload(),
-            remove_opkg_dependencies,
             || self.restore_state(restart),
         )
     }
 
     fn rollback_with(
         &self,
+        clean_now: bool,
         quiesce: impl FnOnce() -> Result<(), String>,
         restore_payload: impl FnOnce() -> Result<(), String>,
-        remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
         restore_state: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         quiesce()?;
         if self.prepared {
             restore_payload()?;
-            self.remove_new_dependencies_with(remove)?;
         }
-        restore_state()
+        restore_state()?;
+        let action = if self.prepared && !self.installed_support.is_empty() {
+            Some(SupportCommit::Rollback {
+                database: self.support_database()?,
+                packages: self.installed_support.clone(),
+            })
+        } else {
+            None
+        };
+        self.commit_with(action, true)?;
+        if !self.installed_support.is_empty() {
+            if clean_now {
+                retry_support_cleanup(&self.layout);
+                if let Err(error) = self.normalize_restored_status() {
+                    report_pending(&self.layout.status, &error);
+                }
+            } else {
+                report_pending(&self.support_database()?.support_path(), "rolled back the extension; support cleanup deferred");
+            }
+        }
+        Ok(())
     }
 
     fn stop_for_rollback(&self) -> Result<(), String> {
@@ -497,15 +614,12 @@ impl Snapshot {
         {
             crate::lifecycle::enable_unlocked(&self.id)?;
         }
-        crate::contributions::changed()?;
-        self.commit()
+        Ok(())
     }
 
-    fn remove_new_dependencies_with(&self, remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>) -> Result<(), String> {
-        let Some(current) = remove_unused_support(
-            &self.layout, &self.directory(), &self.install_candidates, remove,
-        )? else { return Ok(()) };
+    fn normalize_restored_status(&self) -> Result<(), String> {
         if let Some(original) = &self.full_status {
+            let current = fs::read_to_string(&self.layout.status).map_err(|err| err.to_string())?;
             let records = |status: &str| -> BTreeSet<String> {
                 status.split("\n\n").map(str::trim).filter(|part| !part.is_empty())
                     .map(str::to_owned).collect()
@@ -516,6 +630,7 @@ impl Snapshot {
         }
         Ok(())
     }
+
     fn restore_payload(&self) -> Result<(), String> {
         if !has_payload_access() {
             return crate::dbus_client::transaction("RestoreTransaction", &self.id);
@@ -692,39 +807,75 @@ fn remove_opkg_dependencies(directory: &Path, packages: &BTreeSet<String>) -> Re
     let config = directory.join("support-remove-opkg.conf");
     let lists = directory.join("empty-lists");
     fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
-    crate::package_policy::offline_config(&config, &lists, directory)?;
+    let architectures = support_opkg(&["print-architecture".into()], Duration::from_secs(5))?;
+    crate::package_policy::offline_config_with_architectures(&config, &lists, directory, &architectures)?;
     crate::install::log_install_message(&format!("Removing {} unused extension dependencies", packages.len()));
     let config = config.to_str().ok_or("invalid support removal configuration path")?;
-    let mut arguments = vec!["--conf", config, "--no-install-recommends", "remove"];
-    arguments.extend(packages.iter().map(String::as_str));
-    sys::opkg(&arguments)
+    let mut arguments = vec!["--conf".into(), config.into(), "--no-install-recommends".into(), "remove".into()];
+    arguments.extend(packages.iter().cloned());
+    support_opkg(&arguments, Duration::from_secs(30)).map(|_| ())
 }
 
-fn remove_unused_support(
-    layout: &Layout,
-    directory: &Path,
-    candidates: &BTreeSet<String>,
-    remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
-) -> Result<Option<String>, String> {
-    if candidates.is_empty() {
-        return Ok(None);
+fn support_opkg(arguments: &[String], timeout: Duration) -> Result<String, String> {
+    fs::create_dir_all(paths::OPKG_TMP).map_err(|err| err.to_string())?;
+    let mut args = vec!["--tmp-dir".into(), paths::OPKG_TMP.into()];
+    args.extend_from_slice(arguments);
+    run_support_command(paths::OPKG, &args, timeout)
+}
+
+fn run_support_command(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+    let result = sys::run_captured(program, args, timeout, None)?;
+    match result.code {
+        Some(0) => Ok(result.output),
+        Some(code) => Err(format!("opkg support cleanup failed with {code}: {}", sys::error_lines(&result.output))),
+        None => Err(format!("opkg support cleanup timed out: {}", sys::error_lines(&result.output))),
     }
+}
+
+fn retry_support_cleanup(layout: &Layout) {
+    if let Err(error) = collect_unused_support(layout) {
+        report_pending(&layout.status, &error);
+    }
+}
+
+fn collect_unused_support(layout: &Layout) -> Result<(), String> {
+    let database = PackageDatabase::open(layout)?;
+    let mut ledger = SupportLedger::read(database)?;
+    if ledger.packages.is_empty() {
+        return Ok(());
+    }
+
     let status = fs::read_to_string(&layout.status).map_err(|err| err.to_string())?;
-    let packages = unused_dependencies(&status, candidates)?;
-    if packages.is_empty() {
-        return Ok(None);
+    let installed = present_packages(&status)?;
+    let before = ledger.packages.len();
+    ledger.packages.retain(|name, package| {
+        installed.get(name).and_then(|fields| PackageIdentity::read(layout, name, fields))
+            .as_ref() == Some(&package.identity)
+    });
+    if ledger.packages.len() != before {
+        ledger.save()?;
     }
-    for name in &packages {
-        crate::ipk::validate_dep_name(name)?;
+
+    let released = ledger.packages.iter().filter_map(|(name, package)| {
+        package.owner.is_none().then(|| name.clone())
+    }).collect();
+    let unused = unused_dependencies(&status, &released)?;
+    // Retain packages with consumers in the ledger. A later transaction
+    // can remove them when the last installed consumer disappears.
+    if unused.is_empty() {
+        return Ok(());
     }
-    remove(directory, &packages)?;
-    // A zero exit can still leave records when opkg did not act on a name.
+    let scratch = ledger.database.support_path();
+    let scratch = scratch.parent().ok_or("missing support ledger directory")?;
+    (layout.remove_support)(scratch, &unused)?;
     let current = fs::read_to_string(&layout.status).map_err(|err| err.to_string())?;
     let installed = present_packages(&current)?;
-    if packages.iter().any(|name| installed.contains_key(name)) {
+    ledger.packages.retain(|name, _| !unused.contains(name) || installed.contains_key(name));
+    ledger.save()?;
+    if unused.iter().any(|name| installed.contains_key(name)) {
         return Err("some newly installed dependencies could not be removed".into());
     }
-    Ok(Some(current))
+    Ok(())
 }
 
 fn write_commit_marker(directory: &Path, action: Option<SupportCommit>) -> Result<(), String> {
@@ -739,7 +890,6 @@ fn finish_committed(
     layout: &Layout,
     id: &str,
     directory: &Path,
-    remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
 ) -> Result<(), String> {
     // A queued transaction can drop its rollback archive even when opkg
     // cleanup keeps failing. A missing marker means only directory GC remains.
@@ -750,32 +900,41 @@ fn finish_committed(
         let action: SupportCommit = serde_json::from_str(&marker).map_err(|err| err.to_string())?;
         let active = PackageDatabase::open(layout)?;
         let recorded = match &action {
-            SupportCommit::Install { database, .. } | SupportCommit::Remove { database } => database,
+            SupportCommit::Install { database, .. }
+            | SupportCommit::Remove { database }
+            | SupportCommit::Rollback { database, .. } => database,
         };
         if recorded == &active {
-            let path = active.support_path(id);
-            let mut packages: BTreeSet<String> = read_optional(&path)?
-                .map(|text| serde_json::from_str(&text)).transpose().map_err(|err| err.to_string())?
-                .unwrap_or_default();
-            match action {
-                SupportCommit::Install { packages: new, .. } => {
-                    packages.extend(new);
-                    if !packages.is_empty() {
-                        let bytes = serde_json::to_vec(&packages).map_err(|err| err.to_string())?;
-                        sys::atomic_write(&path, &bytes, 0o600)?;
-                    }
+            let mut ledger = SupportLedger::read(active)?;
+            let (packages, owner) = match action {
+                SupportCommit::Install { packages: InstallPackages::Identified(packages), .. } => {
+                    (packages, Some(id.to_owned()))
+                }
+                SupportCommit::Install { packages: InstallPackages::Legacy(_), .. } => {
+                    (SupportPackages::new(), None)
                 }
                 SupportCommit::Remove { .. } => {
-                    remove_unused_support(layout, directory, &packages, remove)?;
-                    crate::install::remove_extension_tree(&path).map_err(|err| err.to_string())?;
-                    let parent = path.parent().ok_or("missing support ledger directory")?;
-                    match File::open(parent).and_then(|file| file.sync_all()) {
-                        Ok(()) => (),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(err) => return Err(err.to_string()),
+                    for package in ledger.packages.values_mut() {
+                        if package.owner.as_deref() == Some(id) {
+                            package.owner = None;
+                        }
+                    }
+                    (SupportPackages::new(), None)
+                }
+                SupportCommit::Rollback { packages, .. } => (packages, None),
+            };
+            if !packages.is_empty() {
+                let status = fs::read_to_string(&layout.status).map_err(|err| err.to_string())?;
+                let installed = present_packages(&status)?;
+                for (name, identity) in packages {
+                    let current = installed.get(&name)
+                        .and_then(|fields| PackageIdentity::read(layout, &name, fields));
+                    if current.as_ref() == Some(&identity) {
+                        ledger.packages.insert(name, ManagedPackage { identity, owner: owner.clone() });
                     }
                 }
             }
+            ledger.save()?;
         }
         // Persist completion before deleting the journal. Replaying an older
         // removal after a later install would otherwise touch the new ledger.
@@ -877,7 +1036,7 @@ fn enqueue_committed(layout: &Layout, id: &str, directory: &Path) -> Result<Path
 }
 
 fn report_pending(directory: &Path, error: &str) {
-    let message = format!("Extension transaction committed, finalization pending at {}: {error}", directory.display());
+    let message = format!("Extension cleanup pending at {}: {error}", directory.display());
     eprintln!("{message}");
     crate::install::log_install_message(&message);
 }
@@ -899,7 +1058,7 @@ fn retry_committed(layout: &Layout, only: Option<&str>) {
         if failed.contains(id) {
             continue;
         }
-        if let Err(error) = finish_committed(layout, id, path, layout.remove_support) {
+        if let Err(error) = finish_committed(layout, id, path) {
             report_pending(path, &error);
             failed.insert(id);
         }
@@ -920,15 +1079,29 @@ fn require_settled_at(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
-/// Called under the manager lock before a new mutation.
+/// Recover interrupted payload changes before writes.
 pub fn recover_all(restart: bool) -> Result<(), String> {
-    recover_at(&Layout::default(), true, |snapshot| snapshot.rollback(restart))
+    recover_payloads(&Layout::default(), restart, false)
 }
 
-/// Restore interrupted mutations before serving. Defer committed support
-/// cleanup so a slow or failing opkg invocation cannot delay startup.
-pub fn recover_startup() -> Result<(), String> {
-    recover_at(&Layout::default(), false, |snapshot| snapshot.rollback(false))
+/// A new install retries committed bookkeeping and support package cleanup.
+pub fn recover_for_install() -> Result<(), String> {
+    recover_payloads(&Layout::default(), true, true)
+}
+
+fn recover_payloads(layout: &Layout, restart: bool, retry: bool) -> Result<(), String> {
+    recover_at(layout, retry, |snapshot| snapshot.rollback_with(
+        false,
+        || snapshot.stop_for_rollback(),
+        || snapshot.restore_payload(),
+        || snapshot.restore_state(restart),
+    ))
+}
+
+/// Restore interrupted payload changes before serving without running any
+/// support package removal scripts.
+pub(crate) fn recover_startup(layout: &Layout) -> Result<(), String> {
+    recover_payloads(layout, false, false)
 }
 
 fn recover_at(
@@ -939,14 +1112,14 @@ fn recover_at(
     for directory in transaction_directories(layout)? {
         if committed_job(&directory).is_some() {
             if !retry {
-                report_pending(&directory, "will retry before the next transaction");
+                report_pending(&directory, "will retry during the next install or uninstall");
             }
             continue;
         }
         if directory.join("committed").exists() {
             if let Some(id) = directory.file_name().and_then(|name| name.to_str()).filter(|id| paths::valid_id(id)) {
                 match enqueue_committed(layout, id, &directory) {
-                    Ok(path) if !retry => report_pending(&path, "will retry before the next transaction"),
+                    Ok(path) if !retry => report_pending(&path, "will retry during the next install or uninstall"),
                     Ok(_) => (),
                     Err(error) => report_pending(&directory, &error),
                 }
@@ -968,8 +1141,19 @@ fn recover_at(
     }
     if retry {
         retry_committed(layout, None);
+        retry_support_cleanup(layout);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_support_record(root: &Path, name: &str, dependencies: &str) -> String {
+    fs::create_dir_all(root.join("info")).unwrap();
+    let list = root.join("info").join(format!("{name}.list"));
+    if !list.exists() {
+        fs::write(list, b"/test/package").unwrap();
+    }
+    format!("Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\nInstalled-Time: 100\n{dependencies}\n")
 }
 
 #[cfg(test)]
@@ -977,138 +1161,174 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_finalization_keeps_recovery_and_new_transactions_available() {
+    fn startup_defers_cleanup_and_keeps_shared_support_until_last_user_is_removed() {
         let root = std::env::temp_dir().join(format!("onekvm-committed-recovery-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let row = |name: &str| format!("Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\n");
-        let base = row("base");
-        let after_removal = format!("{base}{}", row("old-support"));
-        fs::write(root.join("status"), &after_removal).unwrap();
-        let removal = Snapshot::test_fixture(&root, "example", Operation::Remove, |directory, packages| {
-            assert_eq!(packages, &["old-support".into()].into());
-            let root = directory.parent().unwrap().parent().unwrap();
-            let attempts = root.join("attempts");
-            let count = read_optional(&attempts).unwrap().map_or(0, |s| s.parse::<u32>().unwrap());
-            fs::write(attempts, (count + 1).to_string()).unwrap();
-            if !root.join("allow-remove").exists() {
-                return Err("fixture: support removal failed".into());
-            }
-            let status = root.join("status");
-            let retained = fs::read_to_string(&status).unwrap().split_inclusive("\n\n")
-                .filter(|paragraph| package_name(paragraph) != "old-support").collect::<String>();
-            fs::write(status, retained).unwrap();
-            Ok(())
-        });
-        let layout = &removal.layout;
-        let ledger = PackageDatabase::open(layout).unwrap().support_path("example");
-        sys::atomic_write(&ledger, br#"["old-support"]"#, 0o600).unwrap();
+        let status = root.join("status");
+        let record = |name, extra| test_support_record(&root, name, extra);
+        let base = record("base", "");
+        fs::write(&status, &base).unwrap();
+        let mut first = Snapshot::test_fixture(
+            &root, "first", Operation::Install(["base".into(), "support".into()].into()),
+            |scratch, packages| {
+                let root = scratch.parent().unwrap();
+                assert_eq!(packages, &["support".into()].into());
+                let attempts = root.join("attempts");
+                let count = read_optional(&attempts).unwrap().map_or(0, |s| s.parse::<u32>().unwrap());
+                fs::write(attempts, (count + 1).to_string()).unwrap();
+                if !root.join("allow-remove").exists() {
+                    return Err("fixture: support removal failed".into());
+                }
+                fs::write(root.join("status"), test_support_record(root, "base", "")).unwrap();
+                Ok(())
+            },
+        );
+        let layout = &first.layout.clone();
+        let support = record("support", "");
+        let second = record("onekvm-extension-second", "Depends: support\n");
+        fs::write(&status, format!("{base}{support}")).unwrap();
+        first.remember_installed_support().unwrap();
+        first.commit().unwrap();
 
-        // Recover a marker left at the original path by an older host or an
-        // interruption immediately after the commit.
+        let removal = Snapshot::begin_at("first", false, layout.clone(), PluginState::default(), true, Operation::Remove).unwrap();
+        // Simulate interruption after the commit marker, before queueing.
         write_commit_marker(&removal.directory(), Some(SupportCommit::Remove {
-            database: removal.removal_database.clone().unwrap(),
+            database: removal.database.clone().unwrap(),
         })).unwrap();
-        recover_at(layout, false, |_| panic!("committed uninstall must not roll back")).unwrap();
+        recover_startup(layout).unwrap();
         assert!(!root.join("attempts").exists(), "startup invoked opkg");
-        for _ in 0..2 {
+
+        for attempt in 1..=2 {
             recover_at(layout, true, |_| panic!("committed uninstall must not roll back")).unwrap();
             require_settled_at(layout).unwrap();
             assert!(!removal.directory().exists());
-            assert_eq!(fs::read_to_string(&ledger).unwrap(), r#"["old-support"]"#);
+            assert_eq!(fs::read_to_string(root.join("attempts")).unwrap(), attempt.to_string());
         }
-        assert_eq!(fs::read_to_string(root.join("attempts")).unwrap(), "2");
-        assert_eq!(transaction_directories(layout).unwrap().len(), 1);
+        let ledger = || SupportLedger::read(PackageDatabase::open(layout).unwrap()).unwrap();
+        assert!(ledger().packages["support"].owner.is_none());
+        assert!(!ledger().packages.contains_key("base"));
+        let same_id = Snapshot::begin_at("first", false, layout.clone(), PluginState::default(), false, Operation::Change).unwrap();
+        same_id.commit().unwrap();
 
-        let other = Snapshot::begin_at("other", false, layout.clone(), PluginState::default(), false, Operation::Change).unwrap();
-        assert!(require_settled_at(layout).is_err());
-        other.commit().unwrap();
-        let install = Snapshot::begin_at("example", false, layout.clone(), PluginState::default(),
-            false, Operation::Install(["new-support".into()].into())).unwrap();
-        let reinstalled = format!("{after_removal}{}", row("new-support"));
-        fs::write(&layout.status, &reinstalled).unwrap();
-        install.commit_install().unwrap();
-        require_settled_at(layout).unwrap();
-        assert_eq!(transaction_directories(layout).unwrap().len(), 2);
-        assert_eq!(fs::read_to_string(&ledger).unwrap(), r#"["old-support"]"#);
-
+        // A second consumer arrives during the failure; finishing a retry
+        // while it is present must keep both the package and its ownership.
+        fs::write(&status, format!("{base}{support}{second}")).unwrap();
         fs::write(root.join("allow-remove"), "").unwrap();
-        recover_at(layout, true, |_| panic!("committed install must not roll back")).unwrap();
-        assert!(transaction_directories(layout).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(&ledger).unwrap(), r#"["new-support"]"#);
-        assert_eq!(fs::read_to_string(&layout.status).unwrap(), format!("{base}{}", row("new-support")));
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert!(ledger().packages.contains_key("support"));
+        assert_eq!(fs::read_to_string(root.join("attempts")).unwrap(), "2");
+
+        let removal = Snapshot::begin_at("second", false, layout.clone(), PluginState::default(), true, Operation::Remove).unwrap();
+        fs::write(&status, format!("{base}{support}")).unwrap();
+        removal.commit().unwrap();
+        assert_eq!(fs::read_to_string(&status).unwrap(), base);
+        assert!(ledger().packages.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn uninstall_prunes_only_support_recorded_at_install_and_retries_after_commit() {
-        let dir = std::env::temp_dir().join(format!("onekvm-support-remove-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let layout = Layout {
-            root: dir.join("transactions"), info: dir.join("info"), apps: dir.join("apps"),
-            status: dir.join("status"), ..Layout::default()
-        };
-        let row = |name: &str, extra: &str| format!(
-            "Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n{extra}\n"
+    fn deferred_cleanup_skips_upgraded_reinstalled_and_manually_adopted_packages() {
+        let root = std::env::temp_dir().join(format!("onekvm-support-changed-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        fs::write(&status, "").unwrap();
+        let names = ["upgrade", "reinstall", "manual", "same-second"];
+        let mut install = Snapshot::test_fixture(
+            &root, "example", Operation::Install(names.map(str::to_owned).into()),
+            |_, _| panic!("changed packages must never be removed"),
         );
-        let before = row("preinstalled", "");
-        fs::write(&layout.status, &before).unwrap();
-        let adoption = ["preinstalled", "shared-support", "unused-one", "unused-two",
-            "onekvm-extension-samba", privileged_runtime::PACKAGE, "onekvm-extension-other"];
-        let install = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false,
-            Operation::Install(adoption.map(str::to_owned).into())).unwrap();
-        let other = row("onekvm-extension-other", "X-OneKVM-Extension-Manifest: fixture\nDepends: shared-support\n");
-        let kept = format!("{before}{other}{}", row("shared-support", ""));
-        let after = format!("{kept}{}{}", row("unused-one", ""), row("unused-two", ""));
-        fs::write(&layout.status, format!("{after}{}{}",
-            row("onekvm-extension-samba", "Depends: shared-support, unused-one, unused-two\n"),
-            row(privileged_runtime::PACKAGE, ""))).unwrap();
-        let database = PackageDatabase::open(&layout).unwrap();
-        let ledger = database.support_path("samba");
-        write_commit_marker(&install.directory(), install.install_support_commit().unwrap()).unwrap();
-        finish_committed(&layout, "samba", &install.directory(), |_, _| panic!("install pruned packages")).unwrap();
-        assert_eq!(serde_json::from_str::<BTreeSet<String>>(&fs::read_to_string(&ledger).unwrap()).unwrap(),
-            ["shared-support", "unused-one", "unused-two"].map(str::to_owned).into());
+        let records = names.map(|name| test_support_record(&root, name, "Auto-Installed: yes\n"));
+        fs::write(&status, records.concat()).unwrap();
+        install.remember_installed_support().unwrap();
+        install.commit().unwrap();
+        let layout = &install.layout;
+        let removal = Snapshot::begin_at("example", false, layout.clone(), PluginState::default(), true, Operation::Remove).unwrap();
+        write_commit_marker(&removal.directory(), Some(SupportCommit::Remove {
+            database: removal.database.clone().unwrap(),
+        })).unwrap();
+        recover_startup(layout).unwrap();
 
-        let removal = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), true,
-            Operation::Change).unwrap();
-        fs::write(&layout.status, &after).unwrap();
-        let directory = removal.directory();
-        write_commit_marker(&directory, Some(SupportCommit::Remove { database })).unwrap();
-        assert_eq!(finish_committed(&layout, "samba", &directory, |_, packages| {
-            assert_eq!(packages, &BTreeSet::from(["unused-one".into(), "unused-two".into()]));
-            fs::write(&layout.status, format!("{kept}{}", row("unused-two", ""))).unwrap();
-            Err("interrupted after first removal".into())
-        }).unwrap_err(), "interrupted after first removal");
-        assert!(directory.join("committed").exists());
-        assert!(ledger.exists());
-        finish_committed(&layout, "samba", &directory, |_, packages| {
-            assert_eq!(packages, &BTreeSet::from(["unused-two".into()]));
-            fs::write(&layout.status, &kept).unwrap();
-            Ok(())
-        }).unwrap();
-        assert_eq!(fs::read_to_string(&layout.status).unwrap(), kept);
-        assert!(!directory.exists());
-        assert!(!ledger.exists());
-        fs::remove_dir_all(dir).unwrap();
+        let changed = [
+            records[0].replace("Version: 1", "Version: 2"),
+            records[1].replace("Installed-Time: 100", "Installed-Time: 101"),
+            records[2].replace("Auto-Installed: yes\n", ""),
+            records[3].clone(),
+        ].concat();
+        fs::rename(root.join("info/same-second.list"), root.join("info/old.list")).unwrap();
+        fs::write(root.join("info/same-second.list"), b"/test/package").unwrap();
+        fs::write(&status, &changed).unwrap();
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert_eq!(fs::read_to_string(&status).unwrap(), changed);
+        let ledger = SupportLedger::read(PackageDatabase::open(layout).unwrap()).unwrap();
+        assert!(ledger.packages.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn committed_remove_does_not_prune_packages_from_a_different_build() {
-        let dir = std::env::temp_dir().join(format!("onekvm-support-slot-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let layout = Layout { status: dir.join("status"), ..Layout::default() };
-        let journal = dir.join("journal/samba");
-        let build = dir.join(".baseline-build-id");
+    fn interrupted_support_cleanup_rechecks_the_remaining_records() {
+        let root = std::env::temp_dir().join(format!("onekvm-support-partial-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        fs::write(&status, "").unwrap();
+        let mut snapshot = Snapshot::test_fixture(
+            &root, "example", Operation::Install(["dep-a".into(), "dep-b".into()].into()),
+            |scratch, packages| {
+                let root = scratch.parent().unwrap();
+                let status = root.join("status");
+                if packages.contains("dep-a") {
+                    assert_eq!(packages, &["dep-a".into(), "dep-b".into()].into());
+                    fs::write(status, test_support_record(root, "dep-b", "")).unwrap();
+                    Err("opkg exited after removing dep-a".into())
+                } else {
+                    assert_eq!(packages, &["dep-b".into()].into());
+                    fs::write(status, "").unwrap();
+                    Ok(())
+                }
+            },
+        );
+        let installed = format!("{}{}", test_support_record(&root, "dep-a", ""), test_support_record(&root, "dep-b", ""));
+        fs::write(&status, installed).unwrap();
+        snapshot.remember_installed_support().unwrap();
+        snapshot.commit().unwrap();
+
+        let layout = &snapshot.layout;
+        let removal = Snapshot::begin_at("example", false, layout.clone(), PluginState::default(), false, Operation::Remove).unwrap();
+        removal.commit().unwrap();
+        assert!(!fs::read_to_string(&status).unwrap().contains("Package: dep-a"));
+        assert!(fs::read_to_string(&status).unwrap().contains("Package: dep-b"));
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert_eq!(fs::read_to_string(&status).unwrap(), "");
+        let ledger = SupportLedger::read(PackageDatabase::open(layout).unwrap()).unwrap();
+        assert!(ledger.packages.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_slot_journals_and_legacy_name_only_records_do_not_adopt_packages() {
+        let root = std::env::temp_dir().join(format!("onekvm-support-slot-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        let build = root.join(".baseline-build-id");
         fs::write(&build, "build-a").unwrap();
-        let database = PackageDatabase::open(&layout).unwrap();
-        let ledger = database.support_path("samba");
-        write_commit_marker(&journal, Some(SupportCommit::Remove { database })).unwrap();
+        fs::write(&status, test_support_record(&root, "support", "")).unwrap();
+        let snap = Snapshot::test_fixture(&root, "example", Operation::Remove, |_, _| panic!("no ownership to collect"));
+        let layout = &snap.layout;
+        let old = PackageDatabase::open(layout).unwrap();
+        let ledger_path = old.support_path();
+        write_commit_marker(&snap.directory(), Some(SupportCommit::Remove { database: old })).unwrap();
+
         fs::write(&build, "build-b").unwrap();
-        sys::atomic_write(&ledger, b"[\"support-from-build-b\"]", 0o600).unwrap();
-        finish_committed(&layout, "samba", &journal, |_, _| panic!("changed build was pruned")).unwrap();
-        assert!(ledger.exists());
-        assert!(!journal.exists());
-        fs::remove_dir_all(dir).unwrap();
+        sys::atomic_write(&ledger_path.with_file_name("example.json"), br#"["support"]"#, 0o600).unwrap();
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert!(!ledger_path.exists());
+        let snap = Snapshot::begin_at("example", false, layout.clone(), PluginState::default(), false, Operation::Change).unwrap();
+        write_commit_marker(&snap.directory(), Some(SupportCommit::Install {
+            database: PackageDatabase::open(layout).unwrap(),
+            packages: InstallPackages::Legacy(["support".into()].into()),
+        })).unwrap();
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert!(SupportLedger::read(PackageDatabase::open(layout).unwrap()).unwrap().packages.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1135,40 +1355,59 @@ mod tests {
     }
 
     #[test]
-    fn support_cleanup_uses_the_persisted_install_plan_and_checks_opkg_result() {
+    fn rollback_cleanup_failure_is_deferred_after_restoring_payload_and_state() {
         let root = std::env::temp_dir().join(format!("onekvm-support-rollback-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let layout = Layout {
-            root: root.join("transactions"), status: root.join("status"), ..Layout::default()
-        };
-        let row = |name: &str| format!("Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\n");
-        let original = format!("{}{}", row("z-base"), row("a-base"));
-        fs::write(&layout.status, &original).unwrap();
-        let candidates = ["z-base", "new-dep", privileged_runtime::PACKAGE].map(str::to_owned).into();
-        let mut snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false, Operation::Install(candidates)).unwrap();
-        snapshot.prepared = true;
-        snapshot.save().unwrap();
-        let mut recovered: Snapshot = serde_json::from_slice(&fs::read(snapshot.directory().join("journal.json")).unwrap()).unwrap();
-        recovered.layout = layout.clone();
-        fs::write(&layout.status, format!("{original}{}", row("new-dep"))).unwrap();
-        assert!(recovered.remove_new_dependencies_with(|_, _| Ok(())).unwrap_err().contains("could not be removed"));
-        let frontend = "onekvm-extension-samba";
-        fs::write(&layout.status, format!("{original}{}{}", row(frontend), row("new-dep"))).unwrap();
-        recovered.rollback_with(
-            || Ok(()),
-            || recovered.restore_status(&fs::read_to_string(&layout.status).unwrap(), &BTreeSet::from([frontend.into()])),
-            |_, packages| {
-                assert!(!fs::read_to_string(&layout.status).unwrap().contains(frontend));
-                assert_eq!(packages, &BTreeSet::from(["new-dep".into()]));
-                fs::write(&layout.status, format!("{}{}", row("a-base"), row("z-base"))).unwrap();
+        let status = root.join("status");
+        let base = test_support_record(&root, "base", "");
+        fs::write(&status, &base).unwrap();
+        let mut snapshot = Snapshot::test_fixture(
+            &root, "example", Operation::Install(["base".into(), "new-dep".into()].into()),
+            |scratch, packages| {
+                assert_eq!(packages, &["new-dep".into()].into());
+                let root = scratch.parent().unwrap();
+                assert!(root.join("restored-state").exists());
+                fs::write(root.join("attempted"), "").unwrap();
+                if root.join("allow-remove").exists() {
+                    fs::write(root.join("status"), test_support_record(root, "base", "")).unwrap();
+                }
                 Ok(())
             },
-            || Ok(()),
-        ).unwrap();
-        assert_eq!(fs::read_to_string(&layout.status).unwrap(), original);
-        recovered.remove_new_dependencies_with(|_, _| panic!("package was already removed")).unwrap();
+        );
+        snapshot.prepared = true;
+        let support = test_support_record(&root, "new-dep", "");
+        let frontend = test_support_record(&root, "onekvm-extension-example", "Depends: new-dep\n");
+        let after = format!("{base}{support}");
+        fs::write(&status, format!("{after}{frontend}")).unwrap();
+        snapshot.remember_installed_support().unwrap();
+        let layout = &snapshot.layout;
+        recover_at(layout, false, |loaded| {
+            loaded.rollback_with(
+                false,
+                || Ok(()),
+                || loaded.restore_status(&fs::read_to_string(&status).unwrap(), &["onekvm-extension-example".into()].into()),
+                || fs::write(root.join("restored-state"), "").map_err(|err| err.to_string()),
+            )
+        }).unwrap();
+        assert!(!root.join("attempted").exists());
+        assert!(!snapshot.directory().exists());
+        assert_eq!(fs::read_to_string(&status).unwrap(), after);
+        assert!(collect_unused_support(layout).unwrap_err().contains("could not be removed"));
+        assert!(root.join("attempted").exists());
+        recover_at(layout, true, |_| panic!("restored payload must not roll back again")).unwrap();
+        require_settled_at(layout).unwrap();
+        fs::write(root.join("allow-remove"), "").unwrap();
+        recover_at(layout, true, |_| unreachable!()).unwrap();
+        assert_eq!(fs::read_to_string(&status).unwrap(), base);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn hanging_support_command_is_timed_out() {
+        let result = run_support_command("/bin/sh", &["-c".into(), "sleep 20 & wait".into()], Duration::from_millis(100));
+        assert!(result.unwrap_err().contains("timed out"));
+    }
+
     #[test]
     fn payload_operations_remain_exclusive_until_the_owner_releases_its_file() {
         let root =
@@ -1187,7 +1426,9 @@ mod tests {
             full_status: None,
             privileged: false,
             install_candidates: BTreeSet::new(),
-            removal_database: None,
+            database: None,
+            removal: false,
+            installed_support: SupportPackages::new(),
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         let first = snapshot.payload_lock().unwrap();
@@ -1304,7 +1545,9 @@ mod tests {
             full_status: Some(full_status.clone()),
             privileged: false,
             install_candidates: BTreeSet::new(),
-            removal_database: None,
+            database: None,
+            removal: false,
+            installed_support: SupportPackages::new(),
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         snapshot.capture_local().unwrap();

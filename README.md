@@ -233,14 +233,18 @@ Rollback removes newly installed support packages that no installed package
 still requires. A support package already installed before the transaction
 keeps any upgrade opkg applied during the failed installation.
 
-Uninstall removes unused support packages recorded as newly installed for the
-extension in the active opkg database. Packages already present at install time,
-and packages another installed package still needs, are retained. An older
-installation or a rebuilt slot database can lack that record. Its support
-packages are retained. If committed support cleanup fails, the host logs
-the pending finalization in the system journal and retries it before the next
-transaction. You can still use the host and manage extensions while that
-cleanup is pending.
+Uninstall removes extension-installed support packages once their last
+installed consumer is gone. The host keeps tracking a shared package until
+then. Each cleanup checks the active package database and the installed
+package's version, install time, ownership flags and opkg file list identity.
+Upgraded, reinstalled and manually adopted packages are retained. Older
+name-only records and packages left by an interruption before opkg's result
+was recorded are also retained.
+
+If support cleanup fails after uninstall or rollback, the host logs it and
+keeps the remaining work for a later install or uninstall. The cleanup runs
+with a deadline. Startup restores interrupted extension payloads and state,
+and the host can serve while support cleanup is pending.
 
 ## Native browser views
 

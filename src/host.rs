@@ -1208,6 +1208,11 @@ fn read_candidates() -> Result<(Vec<ReconcileCandidate>, Vec<String>), String> {
         if !paths::valid_id(id) {
             continue;
         }
+        // Startup can serve other extensions if recovery of this payload
+        // failed. Leave this one stopped until its journal is recovered.
+        if crate::transaction::pending(id) {
+            continue;
+        }
         if !crate::package_policy::extension_installed(id)? {
             continue;
         }
