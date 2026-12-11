@@ -256,9 +256,10 @@ marked for removal by a failed package script. Cleanup removes consumers before
 their dependencies. After 30 seconds it lets the current opkg removal finish
 and defers further removals to the next install or uninstall. An extension
 package operation may have to wait for a slow package script to finish.
-If a support package script hangs, state-changing requests return Busy until
-the script exits or an administrator restarts the device, after which the next
-install or uninstall resumes pending support cleanup.
+If a support package script hangs, state-changing D-Bus and FFI requests return
+Busy, and state-changing CLI commands wait for the lock. After the script exits
+or an administrator restarts the device, the next install or uninstall resumes
+pending support cleanup.
 Startup recovery retries interrupted extension transactions while the host
 serves requests.
 

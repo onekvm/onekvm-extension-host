@@ -282,4 +282,25 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn host_ffi_rejects_an_unrelated_manager_callback_descriptor() {
+        sys::with_test_manager_flock(|_| {
+            let unrelated = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+                .unwrap();
+            let mut host = Host::new();
+            let host = (&mut host as *mut Host).cast();
+            expect_status(
+                "ManagerApplyConfig",
+                -1,
+                "invalid manager lock descriptor",
+                |error| unsafe {
+                    onekvm_host_apply_config(
+                        host, c"Invalid!".as_ptr(), 0, c"{}".as_ptr(), ptr::null_mut(), 0,
+                        unrelated.as_raw_fd(), error,
+                    )
+                },
+            );
+        });
+    }
 }

@@ -101,6 +101,7 @@ fn run_host(
         retry_startup_recovery(
             || with_lock(&|| transaction::recover_startup(&layout)),
             std::thread::sleep,
+            |message| eprintln!("{message}"),
         );
     })?;
     serve()
@@ -109,6 +110,7 @@ fn run_host(
 fn retry_startup_recovery(
     attempt: impl Fn() -> Result<(), ManagerLockError>,
     wait: impl Fn(std::time::Duration),
+    mut log: impl FnMut(std::fmt::Arguments<'_>),
 ) {
     use std::time::Duration;
     const MAX_DELAY: u64 = 30;
@@ -118,14 +120,14 @@ fn retry_startup_recovery(
         let result = attempt();
         if matches!(result, Err(ManagerLockError::Busy)) {
             if !waiting_for_lock {
-                eprintln!("extension host: startup recovery waiting for the extension manager lock");
+                log(format_args!("extension host: startup recovery waiting for the extension manager lock"));
                 waiting_for_lock = true;
             }
             wait(Duration::from_secs(MAX_DELAY));
             continue;
         }
         if waiting_for_lock {
-            eprintln!("extension host: startup recovery finished waiting for the extension manager lock");
+            log(format_args!("extension host: startup recovery finished waiting for the extension manager lock"));
             waiting_for_lock = false;
         }
 
@@ -133,10 +135,10 @@ fn retry_startup_recovery(
             return;
         };
         let Some(seconds) = retry_delays.next() else {
-            eprintln!("extension host: automatic recovery stopped after 7 attempts: {err}; will try again on a later extension transaction or host restart");
+            log(format_args!("extension host: automatic recovery stopped after 7 attempts: {err}; will try again on a later extension transaction or host restart"));
             return;
         };
-        eprintln!("extension host: recovery pending, retry in {seconds} s: {err}");
+        log(format_args!("extension host: recovery pending, retry in {seconds} s: {err}"));
         wait(Duration::from_secs(seconds));
     }
 }
@@ -196,14 +198,18 @@ mod tests {
         use std::cell::{Cell, RefCell};
         let attempts = Cell::new(0);
         let delays = RefCell::new(Vec::new());
-        super::retry_startup_recovery(|| {
-            attempts.set(attempts.get() + 1);
-            if attempts.get() == 3 {
-                Ok(())
-            } else {
-                Err(ManagerLockError::Failed("still pending".into()))
-            }
-        }, |duration| delays.borrow_mut().push(duration.as_secs()));
+        super::retry_startup_recovery(
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    Ok(())
+                } else {
+                    Err(ManagerLockError::Failed("still pending".into()))
+                }
+            },
+            |duration| delays.borrow_mut().push(duration.as_secs()),
+            |_| {},
+        );
         assert_eq!(attempts.get(), 3);
         assert_eq!(*delays.borrow(), [1, 2]);
     }
@@ -213,11 +219,15 @@ mod tests {
         use std::cell::{Cell, RefCell};
         let attempts = Cell::new(0);
         let delays = RefCell::new(Vec::new());
-        super::retry_startup_recovery(|| {
-            attempts.set(attempts.get() + 1);
-            assert!(attempts.get() <= 7, "startup recovery did not stop");
-            Err(ManagerLockError::Failed("permanent error".into()))
-        }, |duration| delays.borrow_mut().push(duration.as_secs()));
+        super::retry_startup_recovery(
+            || {
+                attempts.set(attempts.get() + 1);
+                assert!(attempts.get() <= 7, "startup recovery did not stop");
+                Err(ManagerLockError::Failed("permanent error".into()))
+            },
+            |duration| delays.borrow_mut().push(duration.as_secs()),
+            |_| {},
+        );
         assert_eq!(attempts.get(), 7);
         assert_eq!(*delays.borrow(), [1, 2, 4, 8, 16, 30]);
     }
@@ -235,11 +245,46 @@ mod tests {
                 _ => Err(ManagerLockError::Failed("recovery failed".into())),
             },
             |duration| delays.borrow_mut().push(duration.as_secs()),
+            |_| {},
         );
         assert!(attempts.into_inner().next().is_none(), "recovery stopped while busy");
         assert_eq!(
             *delays.borrow(),
             [1, 2, 30, 30, 30, 30, 30, 30, 30, 30, 4, 8, 16, 30, 30, 30],
+        );
+    }
+
+    #[test]
+    fn startup_recovery_logs_each_busy_period_once() {
+        use std::cell::RefCell;
+        use ManagerLockError::{Busy, Failed};
+
+        let results = RefCell::new(
+            [
+                Err(Busy),
+                Err(Busy),
+                Err(Failed("recovery failed".into())),
+                Err(Busy),
+                Err(Busy),
+                Ok(()),
+            ]
+            .into_iter(),
+        );
+        let mut messages = Vec::new();
+        super::retry_startup_recovery(
+            || results.borrow_mut().next().expect("recovery did not stop"),
+            |_| {},
+            |message| messages.push(message.to_string()),
+        );
+        assert_eq!(
+            messages,
+            [
+                "extension host: startup recovery waiting for the extension manager lock",
+                "extension host: startup recovery finished waiting for the extension manager lock",
+                "extension host: recovery pending, retry in 1 s: recovery failed",
+                "extension host: startup recovery waiting for the extension manager lock",
+                "extension host: startup recovery finished waiting for the extension manager lock",
+            ],
         );
     }
 

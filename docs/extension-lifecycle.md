@@ -85,9 +85,10 @@ recovery logs the package and reason and keeps the support ledger for retry.
 Each opkg invocation updates the live package database. The host stops
 starting removals after a 30-second cleanup budget and waits for any running
 removal and its package scripts to finish.
-If a support package script hangs, state-changing requests return Busy until
-the script exits or an administrator restarts the device, after which the next
-install or uninstall resumes pending support cleanup.
+If a support package script hangs, state-changing D-Bus and FFI requests return
+Busy, and state-changing CLI commands wait for the lock. After the script exits
+or an administrator restarts the device, the next install or uninstall resumes
+pending support cleanup.
 Payload recovery errors are returned with the retained snapshot location. A
 durable commit marker prevents cleanup failures from rolling back a healthy
 upgrade.

@@ -1801,10 +1801,19 @@ mod tests {
             eprintln!("skip real opkg: ONEKVM_SKIP_REAL_OPKG=1");
             return;
         }
-        let (native, prefix) = native_opkg().expect(
-            "Missing OE opkg-native sysroot. Set ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS to its \
-             tmp/sysroots-components/x86_64 directory or explicitly skip with ONEKVM_SKIP_REAL_OPKG=1",
-        );
+        let (native, prefix) = native_opkg().unwrap_or_else(|| {
+            let problem = match std::env::var_os("ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS") {
+                Some(path) => format!(
+                    "OE opkg-native was not found under ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS={path:?}"
+                ),
+                None => "Missing OE opkg-native sysroot".into(),
+            };
+            panic!(
+                "{problem}. Point ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS at the \
+                 tmp/sysroots-components/x86_64 directory containing opkg-native/usr/bin/opkg or explicitly \
+                 skip with ONEKVM_SKIP_REAL_OPKG=1"
+            );
+        });
         let root = std::env::temp_dir().join(format!("onekvm-native-cleanup-{}-{slow}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let status = root.join("status");
