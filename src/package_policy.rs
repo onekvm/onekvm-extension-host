@@ -162,13 +162,46 @@ pub(crate) fn reject_installed_scripts(info: &Path, package: &str) -> Result<(),
 
 pub(crate) type Payloads = BTreeMap<String, (String, PathBuf)>;
 
+/// Opkg caches downloads under names derived from the source URL. Older
+/// versions can truncate the suffix, so recognize those archives by magic.
+pub(crate) fn cached_ipks(cache: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::io::Read;
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(cache).map_err(|err| format!("read opkg cache: {err}"))? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let path = entry.path();
+        if !fs::metadata(&path).map_err(|err| format!("inspect {}: {err}", path.display()))?.is_file() {
+            continue;
+        }
+        if is_ipk_path(&path) {
+            files.push(path);
+            continue;
+        }
+        let mut file = fs::File::open(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let mut magic = [0; 8];
+        match file.read_exact(&mut magic) {
+            Ok(()) if &magic == b"!<arch>\n" => files.push(path),
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => (),
+            Err(err) => return Err(format!("read {}: {err}", path.display())),
+        }
+    }
+    Ok(files)
+}
+
+fn is_ipk_path(path: &Path) -> bool {
+    path.extension().is_some_and(|value| value == "ipk")
+}
+
 fn checked_payloads(
     files: Vec<PathBuf>,
     protected: &BTreeSet<String>,
 ) -> Result<Payloads, String> {
     let mut packages = Payloads::new();
     for path in files {
-        let fields = crate::ipk::read_package_control(&path)?;
+        let fields = crate::ipk::read_package_control(&path)
+            .map_err(|err| format!("read cached package {}: {err}", path.display()))?;
         let name = &fields["Package"];
         // These names may later be passed back to opkg as exact remove targets.
         crate::ipk::validate_dep_name(name)?;
@@ -307,12 +340,7 @@ fn offline_install_arguments_at(
     configure: impl FnOnce(&Path, &Path, &Path) -> Result<(), String>,
 ) -> Result<InstallPlan, String> {
     let mut files = local.to_vec();
-    for entry in fs::read_dir(cache).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if path.extension().is_some_and(|value| value == "ipk") {
-            files.push(path);
-        }
-    }
+    files.extend(cached_ipks(cache)?);
     if info.dependencies.iter().any(|dep| dep.name == OLED_DBUS_POLICY) {
         let baseline = fs::read_to_string(baseline)
             .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
@@ -322,6 +350,7 @@ fn offline_install_arguments_at(
     }
     let packages = checked_payloads(files, &image_packages_at(baseline)?)?;
     let runtime = verify_install_payloads(&packages, local, info, status, trust)?;
+    let payload_arguments = offline_payload_arguments(tmp, &packages)?;
     let empty = tmp.join("empty-lists");
     fs::create_dir_all(&empty).map_err(|error| error.to_string())?;
     let config = tmp.join("offline.conf");
@@ -331,15 +360,35 @@ fn offline_install_arguments_at(
         arguments.push("--force-reinstall".into());
     }
     arguments.push("install".into());
-    arguments.extend(
-        packages
-            .values()
-            .map(|(_, path)| path.to_string_lossy().into_owned()),
-    );
+    arguments.extend(payload_arguments);
     crate::install::log_install_message(
         "Verified optional dependencies; system-image packages are protected",
     );
     Ok(InstallPlan { arguments, runtime, packages: packages.into_keys().collect() })
+}
+
+fn offline_payload_arguments(tmp: &Path, packages: &Payloads) -> Result<Vec<String>, String> {
+    let staged = tmp.join("payloads");
+    packages.values().enumerate().map(|(index, (_, path))| {
+        if is_ipk_path(path) {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        // Opkg treats an argument without a recognized suffix as a package
+        // name. Link the already verified bytes under a short archive name.
+        fs::create_dir_all(&staged).map_err(|err| err.to_string())?;
+        let alias = staged.join(format!("{index}.ipk"));
+        // file:// feeds may cache symlinks to packages on another filesystem.
+        let source = path.canonicalize().map_err(|err| err.to_string())?;
+        fs::hard_link(&source, &alias).or_else(|err| {
+            if err.raw_os_error() == Some(libc::EXDEV) {
+                fs::copy(&source, &alias).map(|_| ())
+            } else {
+                Err(err)
+            }
+        })
+            .map_err(|err| format!("stage cached package {}: {err}", path.display()))?;
+        Ok(alias.to_string_lossy().into_owned())
+    }).collect()
 }
 
 pub(crate) struct InstallTrust<'a> {
@@ -564,6 +613,46 @@ mod tests {
         assert_eq!(plan.arguments, ["--conf", tmp.join("offline.conf").to_str().unwrap(),
             "--force-reinstall", "install", frontend_ipk.to_str().unwrap()]);
         assert!(plan.runtime.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_plan_keeps_packages_with_long_truncated_cache_names() {
+        let root = std::env::temp_dir().join(format!("onekvm-cache-long-{}", std::process::id()));
+        let cache = root.join("cache");
+        let tmp = root.join("tmp");
+        let baseline = root.join("baseline");
+        fs::create_dir_all(&cache).unwrap();
+        let status = "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n";
+        fs::write(&baseline, status).unwrap();
+        let frontend = format!("onekvm-extension-{}", "long-package".repeat(5));
+        let full = format!("{}_{frontend}_0.1.0-r0_onekvm_qemux86_64.ipk", "a".repeat(32));
+        assert!(full.len() > 123);
+        let cached = fixture_with_control(&cache, &full[..123], &frontend, "1", "", None);
+        assert!(!is_ipk_path(&cached));
+        fs::write(cache.join("index.asc"), b"fixture signature").unwrap();
+        assert_eq!(cached_ipks(&cache).unwrap(), [cached.clone()]);
+        let info = crate::ipk::PackageInfo {
+            name: frontend.clone(),
+            version: "1".into(),
+            architecture: "all".into(),
+            dependencies: Vec::new(),
+            manifest: crate::manifest::Manifest::default(),
+            payload_bytes: 0,
+            preview_icon_data_url: String::new(),
+        };
+        let trust = InstallTrust {
+            info: &root, lists: &root, keys: PackageFeedKeys::default(),
+            runtime: privileged_runtime::Layout::default(),
+        };
+        let plan = offline_install_arguments_at(
+            &tmp, &cache, &[], false, &info, status, &baseline, &trust,
+            |_, _, _| Ok(()),
+        ).unwrap();
+        assert_eq!(plan.packages, [frontend].into());
+        let alias = Path::new(plan.arguments.last().unwrap());
+        assert_eq!(alias, tmp.join("payloads/0.ipk"));
+        assert_eq!(fs::read(alias).unwrap(), fs::read(cached).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

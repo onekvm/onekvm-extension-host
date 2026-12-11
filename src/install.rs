@@ -667,14 +667,7 @@ fn require_feed_space(path: &str, bytes: u64) -> Result<(), String> {
 fn inspect_cached_extension(cache: &Path, package_name: &str) -> Result<PackageInfo, String> {
     let architectures = opkg_architectures()?;
     let mut last_err = "downloaded package not found in cache".to_string();
-    let Ok(entries) = fs::read_dir(cache) else {
-        return Err(last_err);
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("ipk") {
-            continue;
-        }
+    for path in crate::package_policy::cached_ipks(cache)? {
         match inspect_ipk(path.to_str().unwrap_or_default(), "", &architectures, None) {
             Ok(info) if info.name == package_name => return Ok(info),
             Ok(_) => continue,
