@@ -166,7 +166,7 @@ pub fn inspect_ipks(
         if name == crate::privileged_runtime::PACKAGE {
             return Err(crate::privileged_runtime::RELEASE_FEED_REQUIRED.into());
         }
-        validate_package_dependencies(&value.info.dependencies, Some(&bundled_names))
+        validate_package_dependencies(name, &value.info.dependencies, Some(&bundled_names))
             .map_err(|err| format!("bundled dependency {name}: {err}"))?;
         let members = read_ar(value.path.to_str().ok_or("invalid bundled package path")?)?;
         let data = members

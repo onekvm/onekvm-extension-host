@@ -7,6 +7,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 
 use crate::{control::parse_control, privileged_runtime};
 
+const OLED_DBUS_POLICY: &str = "onekvm-extension-nanokvm-oled-dbus";
 const BASELINE: &str = "/usr/share/onekvm/opkg-baseline/status";
 pub(crate) const INFO: &str = "/var/lib/opkg/info";
 pub(crate) const STATUS: &str = "/var/lib/opkg/status";
@@ -43,10 +44,18 @@ fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
             "onekvm-ui",
             "onekvm-extension-host",
             "onekvm-plugin-manager",
+            OLED_DBUS_POLICY,
         ]
         .map(str::to_owned),
     );
     Ok(names)
+}
+
+fn installed_package(status: &str, name: &str) -> bool {
+    status.split("\n\n").filter_map(|stanza| parse_control(stanza.as_bytes()).ok()).any(|fields| {
+        fields.get("Package").is_some_and(|package| package == name)
+            && fields.get("Status").is_some_and(|value| value.split_whitespace().last() == Some("installed"))
+    })
 }
 
 pub(crate) fn read_install_status(path: &Path) -> Result<String, String> {
@@ -180,6 +189,13 @@ pub fn offline_install_arguments(
             files.push(path);
         }
     }
+    if info.dependencies.iter().any(|dep| dep.name == OLED_DBUS_POLICY) {
+        let baseline = fs::read_to_string(BASELINE)
+            .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
+        if !installed_package(&baseline, OLED_DBUS_POLICY) || !installed_package(status, OLED_DBUS_POLICY) {
+            return Err(format!("OLED requires {OLED_DBUS_POLICY} from the system image; {UPDATE_HINT}"));
+        }
+    }
     let packages = checked_payloads(files, &image_packages()?)?;
     let mut runtime = None;
     let wants_runtime = info.manifest.privileged_runtime.is_some();
@@ -292,6 +308,7 @@ mod tests {
         assert!(names.contains("musl"));
         assert!(names.contains("onekvm-extension-host"));
         assert!(names.contains("onekvm-core"));
+        assert!(names.contains(OLED_DBUS_POLICY));
         assert!(!names.contains("onekvm-extension-ocr"));
         assert!(!names.contains("removed"));
         assert!(!names.contains("tailscale"));

@@ -59,6 +59,18 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "zerotier-one",
 ];
 
+// Named support packages for specific OneKVM extensions. The installer
+// authenticates downloaded support packages separately from the frontend.
+const COMPONENT_DEPENDENCIES: &[(&str, &str)] = &[
+    ("onekvm-extension-codex", "openai-codex"),
+    ("onekvm-extension-firewall", "nftables"),
+    ("onekvm-extension-nanokvm-oled", "onekvm-extension-nanokvm-oled-dbus"),
+    ("onekvm-extension-pangolin", "pangolin-newt"),
+    ("onekvm-extension-rdp", "onekvm-freerdp"),
+    ("onekvm-extension-tailscale", "onekvm-tailscale-state-write"),
+    ("onekvm-extension-zerotier", "onekvm-zerotier-state-write"),
+];
+
 #[derive(Debug, Clone)]
 pub struct PackageDependency {
     pub name: String,
@@ -141,7 +153,7 @@ pub fn inspect_ipk(
     let platform: Vec<_> = dependencies.iter()
         .filter(|dependency| dependency.name != crate::privileged_runtime::PACKAGE)
         .cloned().collect();
-    validate_package_dependencies(&platform, bundled)?;
+    validate_package_dependencies(&info_name, &platform, bundled)?;
     if !image_checked {
         verify_runtime_image(
             data.reader(&mut file).map_err(|e| e.to_string())?,
@@ -365,11 +377,13 @@ fn feed_dependency_allowed(name: &str) -> bool {
 }
 
 pub fn validate_package_dependencies(
+    package: &str,
     dependencies: &[PackageDependency],
     bundled: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
     for dependency in dependencies {
         let allowed = feed_dependency_allowed(&dependency.name)
+            || COMPONENT_DEPENDENCIES.contains(&(package, dependency.name.as_str()))
             || bundled.is_some_and(|set| set.contains(&dependency.name));
         if !allowed {
             return Err(format!(
@@ -951,7 +965,7 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_archive_path, inspect_ipk, parse_package_dependencies, validate_package_dependencies,
+        COMPONENT_DEPENDENCIES, clean_archive_path, inspect_ipk, parse_package_dependencies, validate_package_dependencies,
     };
     use flate2::{Compression, write::GzEncoder};
     use std::{collections::BTreeSet, fs, io::Write};
@@ -969,9 +983,20 @@ mod tests {
     #[test]
     fn rejects_unknown_dependencies() {
         let deps = parse_package_dependencies("curl").unwrap();
-        assert!(validate_package_dependencies(&deps, None).is_err());
+        assert!(validate_package_dependencies("onekvm-extension-probe", &deps, None).is_err());
         let deps = parse_package_dependencies("onekvm-core, musl").unwrap();
-        validate_package_dependencies(&deps, None).unwrap();
+        validate_package_dependencies("onekvm-extension-probe", &deps, None).unwrap();
+    }
+
+    #[test]
+    fn admits_component_dependencies_only_for_their_frontend() {
+        for (package, dependency) in COMPONENT_DEPENDENCIES {
+            let deps = parse_package_dependencies(dependency).unwrap();
+            validate_package_dependencies(package, &deps, None).unwrap();
+            assert!(validate_package_dependencies("onekvm-extension-probe", &deps, None).is_err());
+        }
+        let deps = parse_package_dependencies("libne10-10").unwrap();
+        assert!(validate_package_dependencies("onekvm-extension-vnc", &deps, None).is_err());
     }
 
     #[test]
@@ -1039,7 +1064,7 @@ mod tests {
     #[test]
     fn accepts_sqlite_runtime_dependency() {
         let deps = parse_package_dependencies("libsqlite3-0 (>= 3.51.3)").unwrap();
-        validate_package_dependencies(&deps, None).unwrap();
+        validate_package_dependencies("onekvm-extension-probe", &deps, None).unwrap();
     }
 
     #[test]
@@ -1048,14 +1073,14 @@ mod tests {
             "ddns-go (>= 6.17.7), frpc, cloudflared, onekvm-ddns-go-storage-transaction, onekvm-extension-storage-transaction-write",
         )
         .unwrap();
-        validate_package_dependencies(&deps, None).unwrap();
+        validate_package_dependencies("onekvm-extension-probe", &deps, None).unwrap();
     }
 
     #[test]
     fn accepts_wireguard_plugin_dependencies() {
         let deps =
             parse_package_dependencies("wireguard-tools, onekvm-kernel-module-wireguard").unwrap();
-        validate_package_dependencies(&deps, None).unwrap();
+        validate_package_dependencies("onekvm-extension-probe", &deps, None).unwrap();
     }
 
     #[test]
@@ -1064,6 +1089,6 @@ mod tests {
             "libcurl4 (>= 8.23.0), libjpeg62 (>= 3.1.3), onekvm-extension-npu-runtime",
         )
         .unwrap();
-        validate_package_dependencies(&deps, None).unwrap();
+        validate_package_dependencies("onekvm-extension-probe", &deps, None).unwrap();
     }
 }
