@@ -527,6 +527,12 @@ fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: 
         }
         let _ = handle.join();
     }
+    // A marketplace request already owns the flock. Keep that same lock in
+    // the install thread, including after an asynchronous reply.
+    let package = package_name.to_owned();
+    let run = sys::inherit_manager_lock(move || {
+        install_package_job(&package, size_bytes, enable_after_install)
+    })?;
     {
         let mut progress = lock_progress();
         if progress.active {
@@ -545,9 +551,8 @@ fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: 
             log_truncated: false,
         };
     }
-    let package = package_name.to_owned();
     *job = Some(thread::spawn(move || {
-        let result = install_package_job(&package, size_bytes, enable_after_install);
+        let result = run();
         let mut progress = lock_progress();
         progress.active = false;
         match &result {

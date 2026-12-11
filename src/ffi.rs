@@ -189,11 +189,11 @@ pub unsafe extern "C" fn onekvm_host_invoke(
             serde_json::to_string(&value).unwrap_or_else(|_| "null".into())
         })
     };
-    // Package requests acquire the manager lock in their own worker. The
-    // progress query reads only the job's progress snapshot.
-    let independent = cstr(id) == Ok("plugin-marketplace")
-        && matches!(cstr(method), Ok("install_package" | "remove_package" | "install_progress"));
-    let result = if independent { invoke() } else { crate::sys::try_with_inventory_lock(invoke) };
+    // The progress query only reads the job's snapshot and must stay available
+    // while the job holds the lock.
+    let progress_query = cstr(id) == Ok("plugin-marketplace")
+        && cstr(method) == Ok("install_progress");
+    let result = if progress_query { invoke() } else { crate::sys::try_with_inventory_lock(invoke) };
     match result {
         Ok(text) => {
             unsafe { *response = CString::new(text).unwrap_or_default().into_raw() };
@@ -301,6 +301,54 @@ mod tests {
                     )
                 },
             );
+        });
+    }
+
+    #[test]
+    fn marketplace_ffi_rejects_package_mutations_while_another_descriptor_holds_the_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        sys::with_test_manager_flock(|lock| {
+            std::thread::scope(|scope| {
+                let (done, completed) = mpsc::channel::<()>();
+                // Let a regression to blocking flock finish with an assertion failure.
+                scope.spawn(move || {
+                    if completed.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+                    }
+                });
+                for (case, method, request) in [
+                    ("remove", c"remove_package", c"{\"package\":\"onekvm-extension-mqtt\"}"),
+                    (
+                        "purge",
+                        c"remove_package",
+                        c"{\"package\":\"onekvm-extension-mqtt\",\"delete_data\":true}",
+                    ),
+                    (
+                        "synchronous install",
+                        c"install_package",
+                        c"{\"package\":\"onekvm-extension-mqtt\",\"wait\":true}",
+                    ),
+                    (
+                        "asynchronous install",
+                        c"install_package",
+                        c"{\"package\":\"onekvm-extension-mqtt\",\"wait\":false}",
+                    ),
+                ] {
+                    let mut response = ptr::null_mut();
+                    expect_status(case, 1, sys::BUSY, |error| unsafe {
+                        // A missing host prevents package changes even if the lock guard breaks.
+                        onekvm_host_invoke(
+                            ptr::null_mut(), c"plugin-marketplace".as_ptr(), method.as_ptr(),
+                            request.as_ptr(), &mut response, error,
+                        )
+                    });
+                    assert!(response.is_null());
+                }
+                drop(done);
+            });
         });
     }
 }

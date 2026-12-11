@@ -1289,8 +1289,11 @@ static void finish_marketplace_job(struct host_server *server, bool reply) {
         sd_bus_reply_method_return(server->pending, "s",
                                    server->response ? server->response : "null");
     } else if (reply) {
-        sd_bus_reply_method_errorf(server->pending, HOST_ERR, "%s",
-                                  server->error ? server->error : "extension host failed");
+        sd_bus_error error = SD_BUS_ERROR_NULL;
+        fail_status(&error, server->status, server->error);
+        server->error = NULL;
+        sd_bus_reply_method_error(server->pending, &error);
+        sd_bus_error_free(&error);
     }
     server->pending = sd_bus_message_unref(server->pending);
     free(server->response);

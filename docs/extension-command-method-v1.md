@@ -53,6 +53,9 @@ already completed the request.
 
 ## Installation progress
 
+If the manager lock is held, `install_package` returns Busy before starting a
+job, including when the request sets `"wait":false`.
+
 The privileged marketplace `install_progress` response includes `log` (UTF-8
 text) and `log_truncated` alongside the existing phase and percentage fields.
 The CLI forwards this read-only query without acquiring the installation lock

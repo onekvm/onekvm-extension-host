@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -114,6 +114,24 @@ fn with_manager_fd<T>(fd: RawFd, f: impl FnOnce() -> T) -> T {
     }
     let _restore = RestoreFd(MANAGER_FD.replace(fd));
     f()
+}
+
+/// Capture the current manager flock for a job that runs on another thread.
+pub(crate) fn inherit_manager_lock<T>(
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<impl FnOnce() -> Result<T, String>, String> {
+    let fd = manager_fd();
+    let lock = if fd >= 0 {
+        // The manager fd remains open for the duration of with_manager_fd.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        Some(fd.try_clone_to_owned().map_err(|err| format!("duplicate manager lock: {err}"))?)
+    } else {
+        None
+    };
+    Ok(move || match lock {
+        Some(lock) => with_manager_fd(lock.as_raw_fd(), f),
+        None => f(),
+    })
 }
 
 /// Run a manager operation only when the global manager lock is immediately
@@ -669,6 +687,26 @@ mod tests {
         });
         assert_eq!(manager_fd(), -1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inherited_manager_lock_outlives_the_caller_and_is_available_to_the_worker() {
+        use super::*;
+
+        let fixture = tempfile_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path();
+        let lock = manager_lock(path, libc::LOCK_NB).unwrap();
+        let run = with_manager_fd(lock.as_raw_fd(), || {
+            inherit_manager_lock(|| {
+                check_manager_fd(path, manager_fd())?;
+                assert!(new_manager_lock(libc::LOCK_NB)?.is_none());
+                Ok(())
+            })
+        }).unwrap();
+        drop(lock);
+        assert!(matches!(manager_lock(path, libc::LOCK_NB), Err(ManagerLockError::Busy)));
+        std::thread::scope(|scope| scope.spawn(run).join().unwrap().unwrap());
+        assert!(manager_lock(path, libc::LOCK_NB).is_ok());
     }
 
     #[test]

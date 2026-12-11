@@ -76,7 +76,12 @@ int onekvm_host_invoke(void *host, const char *id, const char *method, const cha
     }
     assert(strcmp(id, "plugin-marketplace") == 0);
     int fd = open(lock_path, O_RDWR | O_CLOEXEC);
-    assert(fd >= 0 && flock(fd, LOCK_EX) == 0);
+    assert(fd >= 0);
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int status = errno == EWOULDBLOCK ? 1 : -errno;
+        close(fd);
+        return status;
+    }
     if (strcmp(request, "\"pause\"") == 0) {
         char byte = 0;
         assert(write(started[1], &byte, 1) == 1);
@@ -204,6 +209,8 @@ int main(void) {
         expect_busy(bus, "ApplyConfig", "stsas", "samba", UINT64_C(1), "{}", 0);
         expect_busy(bus, "Disable", "st", "samba", UINT64_C(1));
         expect_busy(bus, "Invoke", "sss", "other-plugin", "do_write", "null");
+        expect_busy(bus, "Invoke", "sss", "plugin-marketplace", "remove_package", "null");
+        expect_busy(bus, "Invoke", "sss", "plugin-marketplace", "install_package", "null");
         assert(flock(lock, LOCK_UN) == 0);
 
         char *response = NULL, *err = NULL;
