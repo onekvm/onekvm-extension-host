@@ -240,6 +240,23 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Wait for a package mutation to finish, including its database write.
+pub fn run_to_completion(command: &str, args: &[String]) -> Result<(), String> {
+    let result = child_command(command)?
+        .args(args)
+        .output()
+        .map_err(|error| format!("{command}: {error}"))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    Err(format!("opkg {}: {}", result.status, error_lines(&output)))
+}
+
 // Drain both output streams through the same socket to preserve their order.
 struct CapturedOutput<'a> {
     socket: UnixStream,

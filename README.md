@@ -244,17 +244,16 @@ was recorded are also retained.
 
 If support cleanup fails after uninstall or rollback, the host logs it and
 keeps the remaining work for a later install or uninstall, including packages
-marked for removal by a failed package script. The cleanup runs
-with a deadline. On timeout the installed package database stays intact, and
-files already removed by opkg may stay absent until cleanup finishes. Startup
-recovery retries interrupted extension transactions while the host serves
-requests.
+marked for removal by a failed package script. Cleanup removes consumers before
+their dependencies. After 30 seconds it lets the current opkg removal finish
+and defers further removals to the next install or uninstall. An extension
+package operation may have to wait for a slow package script to finish.
+Startup recovery retries interrupted extension transactions while the host
+serves requests.
 
 Run direct opkg commands before or after extension install, uninstall, or
-recovery. Direct opkg commands bypass the extension manager lock. A package
-changed after the host's final identity check can still have its files removed
-before the host detects the change and defers cleanup. Changes between the
-final database check and publication can also race with cleanup.
+recovery. Direct opkg commands bypass the extension manager lock and can
+change packages between the host's last identity check and the removal.
 
 ## Native browser views
 

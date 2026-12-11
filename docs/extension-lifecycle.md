@@ -82,6 +82,9 @@ root-only host when Core's CLI child lacks filesystem access capabilities.
 The rollback removes packages first installed by the failed transaction if no
 remaining installed package requires them. If opkg cannot complete removal,
 recovery logs the package and reason and keeps the support ledger for retry.
+Each opkg invocation updates the live package database. The host stops
+starting removals after a 30-second cleanup budget and waits for any running
+removal and its package scripts to finish.
 Payload recovery errors are returned with the retained snapshot location. A
 durable commit marker prevents cleanup failures from rolling back a healthy
 upgrade.
