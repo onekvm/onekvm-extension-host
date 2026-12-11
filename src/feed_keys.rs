@@ -201,6 +201,59 @@ fn prepare_keyring_at(
     Ok(())
 }
 
+// The image also trusts its build key for ordinary feeds and offline bundles.
+// Import only the separately provisioned release key for privileged packages.
+pub fn signed_package_hashes(
+    lists: &Path,
+    keys: &[&Path],
+    wanted: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let home = TempHome::new(&std::env::temp_dir())?;
+    for key in keys {
+        if !root_owned_source(key) {
+            return Err(format!("image package public key {} is unavailable", key.display()));
+        }
+        let output = gpg(&home.0).arg("--import").arg(key).output()
+            .map_err(|err| format!("import image package public key: {err}"))?;
+        if !output.status.success() {
+            return Err(format!("cannot import image package public key {}", key.display()));
+        }
+    }
+    let staged = home.0.join("Packages");
+    let signature = home.0.join("Packages.asc");
+    let mut found = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(lists).map_err(|err| err.to_string())? {
+        let index = entry.map_err(|err| err.to_string())?.path();
+        if index.extension().and_then(|suffix| suffix.to_str()) != Some("asc") {
+            continue;
+        }
+        let Ok(data) = fs::read(index.with_extension("")) else { continue };
+        let text = String::from_utf8_lossy(&data);
+        let candidates: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("SHA256sum: "))
+            .filter(|hash| wanted.contains(*hash)).collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        fs::write(&staged, &data).map_err(|err| err.to_string())?;
+        fs::copy(&index, &signature).map_err(|err| err.to_string())?;
+        let output = gpg(&home.0)
+            .args(["--trust-model", "always", "--no-auto-key-retrieve", "--status-fd", "1", "--verify"])
+            .arg(&signature).arg(&staged).output()
+            .map_err(|err| format!("verify OneKVM release package index: {err}"))?;
+        let status = String::from_utf8_lossy(&output.stdout);
+        if output.status.success()
+            && status.lines().filter_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG "))
+                .any(|record| record.split_ascii_whitespace().skip(6).take(3).eq(["19", "8", "00"]))
+        {
+            found.extend(candidates.into_iter().map(str::to_owned));
+        }
+        if found == *wanted {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 struct TempHome(PathBuf);
 
 impl TempHome {

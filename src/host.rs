@@ -187,13 +187,13 @@ pub fn apply(
                 if crate::runtime_identity::is_managed(&extension.manifest) {
                     prepare_runtime(&extension)?;
                 }
-                start_image_backend(&extension.manifest)?;
+                crate::privileged_runtime::start(&extension.manifest)?;
             }
             stop_helper(id)?;
             stop_legacy(id)?;
             if event == "disable" {
-                if let Some(unit) = image_backend(&extension.manifest) {
-                    stop_systemd_unit(unit)?;
+                if extension.manifest.privileged_runtime.is_some() {
+                    crate::privileged_runtime::stop(id)?;
                 }
                 crate::runtime_image::stop(&extension)?;
             }
@@ -1306,9 +1306,9 @@ fn reconcile_one(host: &Host, id: &str, state: &PluginState) -> Result<(), Strin
             prepare_enabled_extension(&extension)?;
         }
         cleanup_disabled_controller(id)?;
-        if state.enabled && image_backend(&extension.manifest).is_some() {
+        if state.enabled && extension.manifest.privileged_runtime.is_some() {
             prepare_runtime(&extension)?;
-            start_image_backend(&extension.manifest)?;
+            crate::privileged_runtime::start(&extension.manifest)?;
         }
         Ok(())
     }
@@ -1814,22 +1814,6 @@ pub fn declared_service_units(manifest: &Manifest) -> Vec<String> {
     units
 }
 
-// The privileged Samba manager belongs to the image. Never start a unit
-// installed by a locally uploaded extension or an optional companion.
-fn image_backend(manifest: &Manifest) -> Option<&'static str> {
-    const SAMBA: &str = "onekvm-samba-manager.service";
-    (manifest.id == "samba"
-        && manifest.services.iter().any(|service| service.unit == SAMBA))
-        .then_some(SAMBA)
-}
-
-fn start_image_backend(manifest: &Manifest) -> Result<(), String> {
-    if let Some(unit) = image_backend(manifest) {
-        unit_action("start", unit)?;
-    }
-    Ok(())
-}
-
 pub fn stop_declared_service_units(manifest: &Manifest, disable: bool) -> Result<(), String> {
     for unit in declared_service_units(manifest) {
         stop_systemd_unit(&unit)?;
@@ -1841,6 +1825,13 @@ pub fn stop_declared_service_units(manifest: &Manifest, disable: bool) -> Result
 }
 
 pub fn stop_extension_runtime(id: &str) -> Result<(), String> {
+    // A disabled or interrupted frontend may have lost its manifest while
+    // systemd still knows its runtime units.
+    if id == crate::privileged_runtime::OWNER
+        && crate::privileged_runtime::Layout::default().record.exists()
+    {
+        crate::privileged_runtime::stop(id)?;
+    }
     stop_helper(id)?;
     stop_legacy_unit(id)?;
     stop_legacy_controller_units(id)?;
@@ -1854,7 +1845,7 @@ pub fn stop_extension_runtime(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_systemd_unit(unit: &str) -> Result<(), String> {
+pub(crate) fn stop_systemd_unit(unit: &str) -> Result<(), String> {
     if is_active(unit) {
         unit_action("stop", unit).map_err(|err| format!("stop {unit}: {err}"))?;
     }

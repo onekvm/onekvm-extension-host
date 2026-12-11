@@ -23,6 +23,7 @@ mod memory;
 mod network_modules;
 mod network_policy;
 mod package_policy;
+mod privileged_runtime;
 mod package_sizes;
 mod paths;
 mod ports;

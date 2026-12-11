@@ -148,6 +148,7 @@ pub fn inspect_ipks(
         accepted,
         Some(&bundled_names),
     )?;
+    crate::privileged_runtime::require_release_feed(&root.manifest)?;
     if root.manifest.runtime_image.is_some() && manifest.version != 2 {
         return Err("runtime images require a publisher-signed IPKS".into());
     }
@@ -161,6 +162,9 @@ pub fn inspect_ipks(
     for (name, value) in &packages {
         if name == &manifest.root {
             continue;
+        }
+        if name == crate::privileged_runtime::PACKAGE {
+            return Err(crate::privileged_runtime::RELEASE_FEED_REQUIRED.into());
         }
         validate_package_dependencies(&value.info.dependencies, Some(&bundled_names))
             .map_err(|err| format!("bundled dependency {name}: {err}"))?;
@@ -181,8 +185,6 @@ pub fn inspect_ipks(
             }
             kernel_packages.push((value.path.clone(), release.clone()));
             kernel_release = release;
-        } else if crate::package_policy::IMAGE_ONLY_DEPENDENCIES.contains(&name.as_str()) {
-            return Err(format!("bundled dependency {name} belongs to the system image"));
         } else {
             return Err(format!(
                 "bundled dependency {name} is outside the extension or kernel support namespaces"

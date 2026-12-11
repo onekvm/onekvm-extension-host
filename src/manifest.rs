@@ -14,6 +14,8 @@ use crate::paths;
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[allow(dead_code)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged_runtime: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub manifest_version: i32,
     pub id: String,
@@ -784,6 +786,7 @@ pub fn runtime_architecture() -> String {
 }
 
 fn validate_manifest(value: &Manifest) -> Result<(), String> {
+    crate::privileged_runtime::validate_manifest(value)?;
     if !(0..=2).contains(&value.manifest_version) {
         return Err(format!(
             "unsupported manifest version {}",

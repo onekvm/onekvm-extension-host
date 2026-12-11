@@ -5,12 +5,11 @@
 use std::collections::BTreeSet;
 use std::{fs, os::unix::fs::symlink, path::Path};
 
-use crate::control::parse_control;
+use crate::{control::parse_control, privileged_runtime};
 
 const BASELINE: &str = "/usr/share/onekvm/opkg-baseline/status";
+pub(crate) const INFO: &str = "/var/lib/opkg/info";
 pub(crate) const STATUS: &str = "/var/lib/opkg/status";
-pub(crate) const IMAGE_ONLY_DEPENDENCIES: &[&str] =
-    &["ca-certificates", "libmosquitto1", "onekvm-samba-runtime"];
 pub const UPDATE_HINT: &str = "System-image packages cannot be changed by plugin installation; update the signed sqfs system image if newer system dependencies are required";
 
 fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
@@ -47,7 +46,6 @@ fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
         ]
         .map(str::to_owned),
     );
-    names.extend(IMAGE_ONLY_DEPENDENCIES.iter().map(|name| name.to_string()));
     Ok(names)
 }
 
@@ -74,32 +72,6 @@ pub(crate) fn read_install_status(path: &Path) -> Result<String, String> {
         }
     }
     Ok(status)
-}
-
-pub(crate) fn validate_image_dependencies(info: &crate::ipk::PackageInfo, status: &str) -> Result<(), String> {
-    let mut required = info.dependencies.iter().filter(|dependency| {
-        IMAGE_ONLY_DEPENDENCIES.contains(&dependency.name.as_str())
-    }).peekable();
-    if required.peek().is_none() {
-        return Ok(());
-    }
-    let baseline = fs::read_to_string(BASELINE)
-        .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
-    for dependency in required {
-        if !image_dependency_installed(&baseline, &dependency.name)
-            || !image_dependency_installed(status, &dependency.name)
-        {
-            return Err(format!("extension requires {} from the system image; {UPDATE_HINT}", dependency.name));
-        }
-    }
-    Ok(())
-}
-
-fn image_dependency_installed(status: &str, name: &str) -> bool {
-    status.split("\n\n").filter_map(|stanza| parse_control(stanza.as_bytes()).ok()).any(|fields| {
-        fields.get("Package").is_some_and(|value| value == name)
-            && fields.get("Status").is_some_and(|state| state.split_whitespace().last() == Some("installed"))
-    })
 }
 
 /// Keep the solver's installed package inventory, but give download-only its
@@ -146,11 +118,21 @@ pub fn validate_local_packages<'a>(names: impl Iterator<Item = &'a str>) -> Resu
     Ok(())
 }
 
+pub(crate) fn reject_installed_scripts(info: &Path, package: &str) -> Result<(), String> {
+    for script in ["preinst", "postinst", "prerm", "postrm"] {
+        match fs::symlink_metadata(info.join(format!("{package}.{script}"))) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(format!("installed extension package {package} has a maintenance script; remove the legacy package before continuing")),
+        }
+    }
+    Ok(())
+}
+
 fn checked_payloads(
     files: Vec<std::path::PathBuf>,
     protected: &BTreeSet<String>,
 ) -> Result<std::collections::BTreeMap<String, (String, std::path::PathBuf)>, String> {
-    let mut packages = std::collections::BTreeMap::new();
+    let mut packages = std::collections::BTreeMap::<String, (String, std::path::PathBuf)>::new();
     for path in files {
         let fields = crate::ipk::read_package_control(&path)?;
         let name = &fields["Package"];
@@ -162,7 +144,7 @@ fn checked_payloads(
         crate::kernel_identity::check_current_package(&fields)?;
         let version = &fields["Version"];
         if let Some((previous, _)) = packages.get(name) {
-            if previous != version {
+            if previous != version || privileged_runtime::hash(&packages[name].1)? != privileged_runtime::hash(&path)? {
                 return Err(format!("conflicting downloaded versions of {name}"));
             }
         } else {
@@ -178,12 +160,19 @@ fn checked_payloads(
 /// Freeze the downloaded transaction: validate every payload, then install with
 /// no software sources configured. Keep original signed indexes untouched;
 /// libsolv's --add-exclude alone is overridable by a hard dependency.
+pub struct InstallPlan {
+    pub arguments: Vec<String>,
+    pub runtime: Option<privileged_runtime::Runtime>,
+}
+
 pub fn offline_install_arguments(
     tmp: &std::path::Path,
     cache: &std::path::Path,
     local: &[std::path::PathBuf],
     reinstall: bool,
-) -> Result<Vec<String>, String> {
+    info: &crate::ipk::PackageInfo,
+    status: &str,
+) -> Result<InstallPlan, String> {
     let mut files = local.to_vec();
     for entry in fs::read_dir(cache).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
@@ -192,6 +181,61 @@ pub fn offline_install_arguments(
         }
     }
     let packages = checked_payloads(files, &image_packages()?)?;
+    let mut runtime = None;
+    let wants_runtime = info.manifest.privileged_runtime.is_some();
+    let info_dir = Path::new(INFO);
+    for (name, (_, path)) in &packages {
+        if crate::paths::valid_package_name(name) {
+            reject_installed_scripts(info_dir, name)?;
+            if name != &info.name {
+                crate::ipk::inspect_extension_control(path)?;
+            }
+        }
+        let fields = crate::ipk::read_package_control(path)?;
+        if privileged_runtime::is_candidate(&fields)
+            && (!wants_runtime || name != privileged_runtime::PACKAGE)
+        {
+            return Err(privileged_runtime::RELEASE_FEED_REQUIRED.into());
+        }
+        for field in ["Provides", "Replaces", "Conflicts", "Pre-Depends"] {
+            if fields.get(field).is_some_and(|value| value.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | '('))
+                .any(|name| name == privileged_runtime::PACKAGE))
+            {
+                return Err(format!("{name} cannot declare {field} for the privileged runtime"));
+            }
+        }
+    }
+    let wanted = packages.iter()
+        .filter(|(name, (_, path))| wants_runtime || (*name != &info.name && !local.contains(path)))
+        .map(|(_, (_, path))| privileged_runtime::hash(path))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if !wanted.is_empty() {
+        let release = Path::new("/etc/opkg/gpg/release-feed-public.asc");
+        let keys = [release, Path::new("/etc/opkg/gpg/feed-public.asc")];
+        let signed = crate::feed_keys::signed_package_hashes(
+            Path::new(crate::paths::OPKG_LISTS),
+            if wants_runtime { &keys[..1] } else { &keys },
+            &wanted,
+        )?;
+        if signed != wanted {
+            return Err(if wants_runtime {
+                privileged_runtime::RELEASE_FEED_REQUIRED
+            } else {
+                "extension support packages must come from an image-trusted OneKVM package feed"
+            }.into());
+        }
+    }
+    if wants_runtime {
+        runtime = privileged_runtime::check_previous(
+            status, info_dir, &privileged_runtime::Layout::default(),
+        )?;
+        if let Some((_, path)) = packages.get(privileged_runtime::PACKAGE) {
+            runtime = Some(privileged_runtime::inspect(path)?);
+        }
+        if runtime.is_none() {
+            return Err(format!("{} is missing from the release dependency transaction", privileged_runtime::PACKAGE));
+        }
+    }
     let empty = tmp.join("empty-lists");
     fs::create_dir_all(&empty).map_err(|error| error.to_string())?;
     let config = tmp.join("offline.conf");
@@ -217,7 +261,7 @@ pub fn offline_install_arguments(
     crate::install::log_install_message(
         "Verified optional dependencies; system-image packages are protected",
     );
-    Ok(arguments)
+    Ok(InstallPlan { arguments, runtime })
 }
 
 #[cfg(test)]
@@ -258,28 +302,6 @@ mod tests {
         assert!(protected_packages("").is_err());
         assert!(protected_packages("not a control file").is_err());
         assert!(protected_packages("Status: install ok installed").is_err());
-    }
-
-    #[test]
-    fn image_only_dependencies_are_protected_even_on_older_images() {
-        let protected = protected_packages(
-            "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n",
-        ).unwrap();
-        for name in IMAGE_ONLY_DEPENDENCIES {
-            assert!(protected.contains(*name));
-        }
-        let protected = protected_packages(
-            "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\nPackage: libglib-2.0-0\nVersion: 1\nArchitecture: all\nStatus: install ok unpacked\n",
-        ).unwrap();
-        assert!(protected.contains("libglib-2.0-0"));
-        assert!(!image_dependency_installed(
-            "Package: libglib-2.0-0\nVersion: 1\nArchitecture: all\nStatus: install ok unpacked\n",
-            "libglib-2.0-0",
-        ));
-        assert!(!image_dependency_installed(
-            "Package: third-party\nVersion: 1\nArchitecture: all\nProvides: libmosquitto1\nStatus: install ok installed\n",
-            "libmosquitto1",
-        ));
     }
 
     #[test]

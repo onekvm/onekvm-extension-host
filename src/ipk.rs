@@ -103,6 +103,9 @@ pub fn inspect_ipk(
         .get("control.tar.gz")
         .ok_or_else(|| "IPK has no control.tar.gz".to_string())?;
     let fields = inspect_control_reader(control.reader(&mut file).map_err(|e| e.to_string())?)?;
+    if crate::privileged_runtime::is_candidate(&fields) {
+        return Err(crate::privileged_runtime::RELEASE_FEED_REQUIRED.into());
+    }
     let dependencies =
         parse_package_dependencies(fields.get("Depends").map(String::as_str).unwrap_or(""))?;
     let info_name = fields["Package"].clone();
@@ -122,7 +125,6 @@ pub fn inspect_ipk(
             fields["Architecture"]
         ));
     }
-    validate_package_dependencies(&dependencies, bundled)?;
     let data = match members.get("data.tar.gz") {
         Some(data) => data,
         None if members.contains_key("data.tar.zst") => {
@@ -135,6 +137,11 @@ pub fn inspect_ipk(
         data.reader(&mut file).map_err(|e| e.to_string())?,
         expected_id,
     )?;
+    crate::privileged_runtime::validate_dependency(&manifest, &dependencies)?;
+    let platform: Vec<_> = dependencies.iter()
+        .filter(|dependency| dependency.name != crate::privileged_runtime::PACKAGE)
+        .cloned().collect();
+    validate_package_dependencies(&platform, bundled)?;
     if !image_checked {
         verify_runtime_image(
             data.reader(&mut file).map_err(|e| e.to_string())?,
@@ -200,6 +207,14 @@ pub fn inspect_ipk(
         payload_bytes,
         preview_icon_data_url: preview,
     })
+}
+
+pub fn inspect_extension_control(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let members = ar_members(&mut file)?;
+    let control = members.get("control.tar.gz").ok_or("extension IPK has no gzip control archive")?;
+    inspect_control_reader(control.reader(&mut file).map_err(|error| error.to_string())?)?;
+    Ok(())
 }
 
 pub fn inspect_control(compressed: &[u8]) -> Result<BTreeMap<String, String>, String> {
@@ -346,7 +361,6 @@ fn validate_dep_name(name: &str) -> Result<(), String> {
 
 fn feed_dependency_allowed(name: &str) -> bool {
     PLATFORM_DEPENDENCIES.contains(&name)
-        || crate::package_policy::IMAGE_ONLY_DEPENDENCIES.contains(&name)
         || name.starts_with("onekvm-kernel-module-")
 }
 
@@ -975,20 +989,21 @@ mod tests {
         }
 
         let manifest = serde_json::json!({
-            "manifest_version": 1, "id": "probe", "version": "1.0", "api_version": 2,
+            "manifest_version": 1, "id": "mqtt", "version": "1.0", "api_version": 2,
             "architecture": crate::manifest::runtime_architecture(), "kind": "service",
-            "entrypoint": "bin/probe", "runtime_identity": "dedicated",
+            "entrypoint": "bin/mqtt", "runtime_identity": "dedicated",
             "i18n": {"default": {"name": "Probe", "description": "Probe"}}
         }).to_string();
         let data = archive(&[
-            ("data/onekvm/apps/probe/1.0/manifest.json", manifest.as_bytes(), 0o644),
-            ("data/onekvm/apps/probe/1.0/bin/probe", b"#!/bin/sh\n", 0o755),
+            ("data/onekvm/apps/mqtt/1.0/manifest.json", manifest.as_bytes(), 0o644),
+            ("data/onekvm/apps/mqtt/1.0/bin/mqtt", b"#!/bin/sh\n", 0o755),
+            ("data/onekvm/apps/mqtt/1.0/lib/libmosquitto.so.1", b"fixture", 0o755),
         ]);
         let architectures = BTreeSet::from(["all".to_owned()]);
         let path = std::env::temp_dir()
             .join(format!("onekvm-dedicated-ipk-{}.ipk", std::process::id()));
         let inspect = |dependencies: &str| {
-            let control = format!("Package: onekvm-extension-probe\nVersion: 1.0-r0\nArchitecture: all\nDepends: {dependencies}\n");
+            let control = format!("Package: onekvm-extension-mqtt\nVersion: 1.0-r0\nArchitecture: all\nDepends: {dependencies}\n");
             let control = archive(&[("control", control.as_bytes(), 0o644)]);
             let mut ipk = b"!<arch>\n".to_vec();
             for (name, bytes) in [
@@ -1006,7 +1021,7 @@ mod tests {
             }
             fs::write(&path, ipk).unwrap();
             let result = inspect_ipk(
-                path.to_str().unwrap(), "onekvm-extension-probe", &architectures, None,
+                path.to_str().unwrap(), "onekvm-extension-mqtt", &architectures, None,
             );
             fs::remove_file(&path).unwrap();
             result
@@ -1014,8 +1029,8 @@ mod tests {
 
         inspect("onekvm-extension-dedicated-account").unwrap();
         inspect("onekvm-extension-dedicated-account, onekvm-extension-dedicated-ipc").unwrap();
-        inspect("onekvm-extension-dedicated-account, ca-certificates, libmosquitto1 (>= 2.1.4)").unwrap();
-        inspect("onekvm-extension-dedicated-account, onekvm-samba-runtime").unwrap();
+        assert!(inspect("onekvm-extension-dedicated-account, libmosquitto1 (>= 2.1.4)").is_err());
+        assert!(inspect("onekvm-extension-dedicated-account, onekvm-samba-runtime").is_err());
         assert!(inspect("onekvm-extension-dedicated-account, some-system-package").is_err());
         let error = inspect("onekvm-extension-dedicated-ipc").unwrap_err();
         assert!(error.contains("requires the onekvm-extension-dedicated-account dependency"), "{error}");

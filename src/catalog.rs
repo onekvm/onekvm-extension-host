@@ -614,6 +614,9 @@ pub fn extension_running(id: &str, manifest: &Manifest, enabled: bool) -> bool {
     if !enabled || manifest.is_environment() {
         return false;
     }
+    if manifest.privileged_runtime.is_some() {
+        return crate::privileged_runtime::is_running();
+    }
     if command_only_extension(manifest) || !resident_service_expected(manifest) {
         return true;
     }

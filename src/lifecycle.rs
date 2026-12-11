@@ -184,7 +184,7 @@ pub fn activate(id: &str, version: &str) -> Result<(), String> {
         if state.active_version == extension.manifest.version {
             return Ok(());
         }
-        let mut snapshot = crate::transaction::Snapshot::begin(id)?;
+        let mut snapshot = crate::transaction::Snapshot::begin(id, extension.manifest.privileged_runtime.is_some())?;
         let result = (|| {
             disable_unlocked(id)?;
             host::stop_extension_runtime(id)?;
@@ -257,7 +257,7 @@ pub fn enable_unlocked(id: &str) -> Result<(), String> {
 
 fn start_enabling(id: &str, manifest: &Manifest, revision: u64) -> Result<(), String> {
     crate::dbus_client::enable(id, revision)?;
-    if manifest.continuous_write() {
+    if manifest.continuous_write() || manifest.privileged_runtime.is_some() {
         check_started(id)?;
     }
     Ok(())

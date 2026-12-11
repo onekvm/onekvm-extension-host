@@ -2,7 +2,7 @@
 //! Shared platform dependencies retain their own opkg state; they are not
 //! silently downgraded when an extension is rolled back.
 use crate::{
-    paths,
+    paths, privileged_runtime,
     state::{self, PluginState},
     sys,
 };
@@ -15,8 +15,7 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const ROOT: &str = "/data/pkg-state/extensions/transactions";
-use crate::package_policy::STATUS;
-const INFO: &str = "/var/lib/opkg/info";
+use crate::package_policy::{INFO, STATUS};
 
 #[derive(Clone)]
 struct Layout {
@@ -25,6 +24,7 @@ struct Layout {
     data: PathBuf,
     info: PathBuf,
     status: PathBuf,
+    privileged: privileged_runtime::Layout,
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -34,6 +34,7 @@ impl Default for Layout {
             data: paths::APP_DATA_ROOT.into(),
             info: INFO.into(),
             status: STATUS.into(),
+            privileged: privileged_runtime::Layout::default(),
         }
     }
 }
@@ -50,6 +51,8 @@ pub struct Snapshot {
     status: String,
     #[serde(default)]
     full_status: Option<String>,
+    #[serde(default)]
+    privileged: bool,
 }
 
 fn package_name(paragraph: &str) -> &str {
@@ -139,7 +142,7 @@ impl Snapshot {
     }
     /// Persist original state before disabling, so interruption during quiesce
     /// can be recovered without requiring a complete payload snapshot.
-    pub fn begin(id: &str) -> Result<Self, String> {
+    pub fn begin(id: &str, privileged: bool) -> Result<Self, String> {
         if !paths::valid_id(id) {
             return Err("invalid transaction extension id".into());
         }
@@ -147,7 +150,10 @@ impl Snapshot {
             return Err(format!("unfinished extension transaction: {id}"));
         }
         let full_status = fs::read_to_string(STATUS).map_err(|error| format!("snapshot opkg status: {error}"))?;
-        let packages = owned_packages(&full_status, id, &Layout::default());
+        let mut packages = owned_packages(&full_status, id, &Layout::default());
+        if privileged {
+            packages.insert(privileged_runtime::PACKAGE.into());
+        }
         let status = full_status
             .split("\n\n")
             .filter(|part| packages.contains(package_name(part)))
@@ -162,6 +168,7 @@ impl Snapshot {
             packages,
             status,
             full_status: Some(full_status),
+            privileged,
         };
         if let Err(error) = snapshot.save() {
             let _ = crate::install::remove_extension_tree(&snapshot.directory());
@@ -192,6 +199,20 @@ impl Snapshot {
                 archive
                     .append_dir_all(key, path)
                     .map_err(|e| e.to_string())?;
+            }
+        }
+        if self.privileged {
+            for (key, path) in [
+                ("privileged-payload", &self.layout.privileged.payload),
+                ("privileged-state", &self.layout.privileged.state),
+            ] {
+                if path.exists() {
+                    archive.append_dir_all(key, path).map_err(|e| e.to_string())?;
+                }
+            }
+            let record = &self.layout.privileged.record;
+            if record.exists() {
+                archive.append_path_with_name(record, "privileged-record").map_err(|e| e.to_string())?;
             }
         }
         if let Ok(entries) = fs::read_dir(&self.layout.info) {
@@ -233,6 +254,9 @@ impl Snapshot {
             crate::host::stop_declared_service_units(&installed.manifest, false)?;
         }
         crate::host::stop_extension_runtime(&self.id)?;
+        if self.privileged {
+            privileged_runtime::stop(&self.id)?;
+        }
         if self.prepared {
             self.restore_payload()?;
         }
@@ -281,6 +305,9 @@ impl Snapshot {
         }
         let status = fs::read_to_string(&self.layout.status)
             .map_err(|error| format!("read opkg status for rollback: {error}"))?;
+        if self.privileged {
+            privileged_runtime::clear(&self.layout.privileged)?;
+        }
         let mut packages = owned_packages(&status, &self.id, &self.layout);
         packages.extend(self.packages.iter().cloned());
         packages.insert(format!("onekvm-extension-{}", self.id));
@@ -314,12 +341,22 @@ impl Snapshot {
                 self.layout.apps.join(&self.id)
             } else if root == "data" {
                 self.layout.data.join(&self.id)
+            } else if self.privileged && root == "privileged-payload" {
+                self.layout.privileged.payload.clone()
+            } else if self.privileged && root == "privileged-state" {
+                self.layout.privileged.state.clone()
+            } else if self.privileged && root == "privileged-record" && parts.as_path().as_os_str().is_empty() {
+                self.layout.privileged.record.clone()
             } else if root == "info" {
                 self.layout.info.clone()
             } else {
                 return Err("invalid snapshot root".into());
             };
-            let target = base.join(parts.as_path());
+            let target = if parts.as_path().as_os_str().is_empty() {
+                base
+            } else {
+                base.join(parts.as_path())
+            };
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -538,6 +575,7 @@ mod tests {
             packages: Default::default(),
             status: String::new(),
             full_status: None,
+            privileged: false,
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         let first = snapshot.payload_lock().unwrap();
@@ -568,6 +606,7 @@ mod tests {
             data: root.join("data"),
             info: root.join("info"),
             status: root.join("status"),
+            ..Layout::default()
         };
         fs::create_dir_all(layout.apps.join("example/1.0")).unwrap();
         fs::create_dir_all(layout.data.join("example")).unwrap();
@@ -594,6 +633,7 @@ mod tests {
             packages: ["onekvm-extension-example".into()].into(),
             status: original.into(),
             full_status: Some(full_status.clone()),
+            privileged: false,
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         snapshot.capture_local().unwrap();

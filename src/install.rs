@@ -20,7 +20,7 @@ use crate::ipks::{inspect_ipks, is_ipks};
 use crate::lifecycle;
 use crate::manifest::{installed_versions, load_installed};
 use crate::memory;
-use crate::paths;
+use crate::{paths, privileged_runtime};
 use crate::state::{read_state, write_state};
 use crate::sys;
 
@@ -261,6 +261,7 @@ fn inspect_local_upload(filename: &str) -> Result<InspectedUpload, String> {
     if !bundle {
         crate::ipks::require_unsigned_development()?;
         let info = inspect_ipk(filename, "", &architectures, None)?;
+        privileged_runtime::require_release_feed(&info.manifest)?;
         if info.manifest.runtime_image.is_some() {
             return Err("runtime images require a publisher-signed IPKS or a signed feed".into());
         }
@@ -623,15 +624,15 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
             );
             log_install_message("Verifying downloaded package and manifest");
             let info = inspect_cached_extension(&cache, package_name)?;
-            crate::package_policy::validate_image_dependencies(&info, &opkg_status)?;
             if info.manifest.runtime_image.is_some() {
                 let rollback_bytes = crate::transaction::snapshot_payload_size(&info.manifest.id)?;
                 // Cache and transaction data live on /data. The download is
                 // already allocated, so reserve the installed files and backup.
                 require_feed_space(paths::OPKG_CACHE, info.payload_bytes.saturating_add(rollback_bytes))?;
             }
-            let arguments =
-                crate::package_policy::offline_install_arguments(&tmp, &cache, &[], false)?;
+            let plan = crate::package_policy::offline_install_arguments(
+                &tmp, &cache, &[], false, &info, &opkg_status,
+            )?;
             log_install_message("Saving previous extension state");
             let prep = prepare_installed_upgrade(&info, enable_after_install)?;
             set_progress(
@@ -644,13 +645,13 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
             if let Err(err) = run_opkg_progress(
                 &tmp,
                 &cache,
-                &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+                &plan.arguments.iter().map(String::as_str).collect::<Vec<_>>(),
                 "install",
                 0,
             ) {
                 return crate::transaction::failed(&prep.snapshot, err);
             }
-            commit_installed_package(&info, prep)
+            commit_installed_package(&info, prep, plan.runtime.as_ref())
         })();
         let _ = fs::remove_dir_all(&cache);
         let _ = fs::remove_dir_all(&tmp);
@@ -959,6 +960,12 @@ fn enabled_after_install(manifest: &crate::manifest::Manifest, state: &crate::st
 
 fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Result<UpgradePrep, String> {
     host::validate_device_variant(&info.manifest)?;
+    if info.manifest.id == privileged_runtime::OWNER && info.manifest.privileged_runtime.is_none() {
+        let layout = privileged_runtime::Layout::default();
+        if layout.record.exists() {
+            return Err("uninstall the current Samba extension before installing a version without its privileged runtime".into());
+        }
+    }
     // An uninstall keeps settings but removes the installed versions. Such a
     // new install must honor the checkbox instead of an old disabled record.
     let existing_install = paths::state_path(&info.manifest.id).exists()
@@ -971,10 +978,15 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Res
     let was_running = state.enabled
         || crate::sandbox::is_active(&paths::unit_name(&info.manifest.id))
         || crate::sandbox::is_active(&paths::helper_unit(&info.manifest.id));
-    let mut snapshot = crate::transaction::Snapshot::begin(&info.manifest.id)?;
+    let mut snapshot = crate::transaction::Snapshot::begin(
+        &info.manifest.id, info.manifest.privileged_runtime.is_some(),
+    )?;
     let preparation = (|| {
         if was_running {
             lifecycle::disable_unlocked(&info.manifest.id)?;
+        }
+        if info.manifest.privileged_runtime.is_some() {
+            privileged_runtime::stop(&info.manifest.id)?;
         }
         host::stop_declared_service_units(&info.manifest, false)?;
         host::stop_extension_runtime(&info.manifest.id)?;
@@ -991,7 +1003,11 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Res
     })
 }
 
-fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(), String> {
+fn commit_installed_package(
+    info: &PackageInfo,
+    prep: UpgradePrep,
+    runtime: Option<&privileged_runtime::Runtime>,
+) -> Result<(), String> {
     let result = (|| {
         log_install_message("Validating installed extension");
         let installed = load_installed(&info.manifest.id, &info.manifest.version)
@@ -1007,6 +1023,12 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
             || installed.manifest.settings_output != info.manifest.settings_output
         {
             return Err("installed storage permission differs from the authenticated package".into());
+        }
+        if installed.manifest.privileged_runtime != info.manifest.privileged_runtime {
+            return Err("installed privileged runtime declaration differs from the authenticated package".into());
+        }
+        if let Some(runtime) = runtime {
+            privileged_runtime::apply(runtime)?;
         }
         crate::runtime_image::record_authenticated(&info.manifest)?;
         if !info.manifest.kernel_modules.is_empty() {
@@ -1039,7 +1061,6 @@ fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(),
 
 fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_after_install: Option<bool>) -> Result<(), String> {
     let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
-    crate::package_policy::validate_image_dependencies(info, &opkg_status)?;
     let cache = unique_temp_dir(paths::OPKG_CACHE, "local-cache-")?;
     let tmp = unique_temp_dir(paths::OPKG_CACHE, "local-tmp-")?;
     let result = (|| {
@@ -1054,19 +1075,20 @@ fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_
                 download_with_opkg(&tmp, &cache, &opkg_status, &download, 0)
             })?;
         }
-        let arguments =
-            crate::package_policy::offline_install_arguments(&tmp, &cache, filenames, true)?;
+        let plan = crate::package_policy::offline_install_arguments(
+            &tmp, &cache, filenames, true, info, &opkg_status,
+        )?;
         let prep = prepare_installed_upgrade(info, enable_after_install)?;
         if let Err(err) = run_opkg_progress(
             &tmp,
             &cache,
-            &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+            &plan.arguments.iter().map(String::as_str).collect::<Vec<_>>(),
             "install",
             0,
         ) {
             return crate::transaction::failed(&prep.snapshot, err);
         }
-        commit_installed_package(info, prep)
+        commit_installed_package(info, prep, plan.runtime.as_ref())
     })();
     let _ = fs::remove_dir_all(&cache);
     let _ = fs::remove_dir_all(&tmp);
@@ -1106,6 +1128,7 @@ pub fn remove_package(name: &str) -> Result<(), String> {
         crate::transaction::recover_all(true)?;
         remove_transaction(id, |state| {
             sys::opkg(&["remove", &package_name])?;
+            remove_privileged_runtime(id)?;
             crate::runtime_image::forget_authenticated(id)?;
             state.enabled = false;
             state.active_version.clear();
@@ -1129,6 +1152,7 @@ pub fn purge(id: &str) -> Result<(), String> {
             if package_installed(&package_name) {
                 sys::opkg(&["remove", &package_name])?;
             }
+            remove_privileged_runtime(id)?;
             crate::runtime_image::forget_authenticated(id)?;
             for name in [
                 Path::new(paths::APPS_ROOT).join(id),
@@ -1150,13 +1174,36 @@ pub fn purge(id: &str) -> Result<(), String> {
     })
 }
 
+fn remove_privileged_runtime(id: &str) -> Result<(), String> {
+    let layout = privileged_runtime::Layout::default();
+    if id == privileged_runtime::OWNER && layout.record.exists() {
+        sys::opkg(&["remove", privileged_runtime::PACKAGE])?;
+        privileged_runtime::clear(&layout)?;
+    }
+    Ok(())
+}
+
 fn remove_transaction(
     id: &str,
     remove: impl FnOnce(&mut crate::state::PluginState) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut snapshot = crate::transaction::Snapshot::begin(id)?;
+    crate::package_policy::reject_installed_scripts(
+        Path::new(crate::package_policy::INFO), &format!("onekvm-extension-{id}"),
+    )?;
+    let privileged = if id == privileged_runtime::OWNER {
+        let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
+        privileged_runtime::check_previous(
+            &status, Path::new(crate::package_policy::INFO), &privileged_runtime::Layout::default(),
+        )?.is_some()
+    } else {
+        false
+    };
+    let mut snapshot = crate::transaction::Snapshot::begin(id, privileged)?;
     let result = (|| {
         stop_before_removal(id, &snapshot.state)?;
+        if privileged {
+            privileged_runtime::stop(id)?;
+        }
         snapshot.capture()?;
         remove(&mut read_state(id)?)
     })();

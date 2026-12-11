@@ -221,12 +221,6 @@ updates use the target image's separate offline installation path. The system up
 precheck reads the target root from SquashFS or EROFS images (`unsquashfs` or
 `dump.erofs`); the RAUC bundle around it is always SquashFS.
 
-The image supplies `ca-certificates`, `libmosquitto1` and
-`onekvm-samba-runtime`. Update the image if an extension needs a newer
-version of one of these packages. Upload the Samba frontend and any required
-kernel modules. The host starts the image's Samba manager when the frontend
-is enabled.
-
 Download prechecks use a disposable copy of the installed package inventory
 with the same feeds. Finish configuring system packages and repair any pending
 opkg records before installing extensions.
@@ -265,3 +259,28 @@ Missing policy preserves existing behavior; unreadable, malformed, oversized,
 unknown-version or unknown-feature policy refuses network operations. This does
 not disable network access inside already installed extensions. The image-level
 Internet firewall controls their public traffic separately.
+
+## Package transactions
+
+The signed image records its opkg baseline. Plugin operations cannot replace
+those system packages. The host resolves dependencies in an isolated opkg
+database and checks the downloaded packages before installing offline. Repair
+any pending records or unpacked packages before installing another extension.
+
+## Privileged extension runtimes
+
+Samba declares `privileged_runtime: "onekvm-samba-runtime"` in its dedicated-account
+frontend and depends on that package in IPK metadata. Install Samba from a feed
+whose index is signed by the OneKVM release public key provisioned at
+`/etc/opkg/gpg/release-feed-public.asc`. Local IPK and IPKS uploads, development
+keys and custom marketplace keys cannot authorize privileged runtimes.
+
+The host verifies the runtime IPK and the downloaded transaction against the
+release-signed indexes, stages the scriptless package under its private prefix,
+and applies its fixed sysusers, tmpfiles and systemd service declarations.
+Disabling Samba stops both units and releases gateway mounts. Removing it also
+deletes its manager payload, generated units and private Samba databases and
+credentials. Unix identities keep their IDs. Files in shared folders and
+independently installed system support packages are preserved. For an old
+scripted Samba runtime, boot a clean image or have an administrator remove
+the legacy runtime before installing the new release.
