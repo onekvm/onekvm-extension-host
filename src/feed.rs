@@ -483,6 +483,24 @@ fn update_source_lists(
     record_refresh: bool,
     log: Option<&crate::catalog_load::CommandLog>,
 ) -> Result<(), FetchError> {
+    update_source_lists_at(
+        base,
+        source,
+        record_refresh,
+        Path::new(paths::OPKG_SOURCE_CONFIGS),
+        Path::new(paths::OPKG_LISTS),
+        |config| sys::opkg_update_with(config, log),
+    )
+}
+
+fn update_source_lists_at(
+    base: &str,
+    source: &Path,
+    record_refresh: bool,
+    directory: &Path,
+    lists: &Path,
+    update: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), FetchError> {
     let failed = |detail: String| FetchError::new(Failure::Failed, detail);
     let text = fs::read_to_string(source)
         .map_err(|e| failed(format!("read {}: {e}", source.display())))?;
@@ -490,17 +508,16 @@ fn update_source_lists(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let directory = Path::new(paths::OPKG_SOURCE_CONFIGS);
     fs::create_dir_all(directory)
         .map_err(|e| failed(format!("prepare {}: {e}", directory.display())))?;
     let config = directory.join(&name);
     sys::atomic_write(&config, format!("{base}\n{text}").as_bytes(), 0o600).map_err(failed)?;
-    let result = sys::opkg_update_with(&config, log);
+    let result = update(&config);
     let _ = fs::remove_file(&config);
     result.map_err(|error| crate::feed_mirrors::update_failure(&error))?;
-    relax_opkg_list_permissions();
+    relax_opkg_list_permissions(lists);
     if record_refresh {
-        record_index_refresh(Path::new(paths::OPKG_LISTS), source).map_err(failed)?;
+        record_index_refresh(lists, source).map_err(failed)?;
     }
     Ok(())
 }
@@ -591,9 +608,9 @@ fn record_index_refresh(lists_root: &Path, source: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn relax_opkg_list_permissions() {
+fn relax_opkg_list_permissions(lists: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(entries) = fs::read_dir(paths::OPKG_LISTS) else {
+    let Ok(entries) = fs::read_dir(lists) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1228,7 +1245,7 @@ mod tests {
         custom_feed_path, custom_source_key, encode_source_file, icon_data_url_from_package_fields,
         load_feed_policy_at, manifest_from_package_fields, opkg_base_config_at,
         parse_source_metadata, parse_url, record_index_refresh, set_path_enabled,
-        valid_feed_source_display_name, valid_icon_data_url, validate_custom_feed_text,
+        update_source_lists_at, valid_feed_source_display_name, valid_icon_data_url, validate_custom_feed_text,
         validate_source_trust, SourceKey,
     };
     use crate::{feed_keys, paths};
@@ -1236,6 +1253,38 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn source_update_records_refresh_from_the_configuration_just_downloaded() {
+        let root = unique_temp_dir();
+        let configs = root.join("configs");
+        let lists = root.join("lists");
+        fs::create_dir(&lists).unwrap();
+        let builtin = root.join("onekvm-feed.conf");
+        let custom = root.join("onekvm-ext-demo.conf");
+        let builtin_config = "src catalog https://official.invalid/feed\n";
+        let custom_config = "src custom https://external.invalid/feed\n";
+        fs::write(&builtin, builtin_config).unwrap();
+        fs::write(&custom, custom_config).unwrap();
+        let refresh = |source: &std::path::Path, contents, index| {
+            update_source_lists_at("dest root /\n", source, true, &configs, &lists, |opkg_config| {
+                assert_eq!(fs::read_to_string(opkg_config).unwrap(), format!("dest root /\n\n{contents}"));
+                let path = lists.join(index);
+                fs::write(&path, b"signed index").unwrap();
+                fs::File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+                Ok(())
+            }).unwrap();
+            assert!(fs::metadata(lists.join(index)).unwrap().modified().unwrap() > UNIX_EPOCH);
+            assert!(!configs.join(source.file_name().unwrap()).exists());
+        };
+        refresh(&builtin, builtin_config, "catalog");
+        assert!(!lists.join("custom").exists());
+        let builtin_index = lists.join("catalog");
+        fs::File::open(&builtin_index).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        refresh(&custom, custom_config, "custom");
+        assert_eq!(fs::metadata(builtin_index).unwrap().modified().unwrap(), UNIX_EPOCH);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn verified_refresh_records_local_time_only_for_the_source_just_updated() {

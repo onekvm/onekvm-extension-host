@@ -40,3 +40,25 @@ sockets should use mode `0660`. The host removes its directory ACL when the last
 Unix route is removed.
 A dedicated extension with Unix routes or a separately packaged
 systemd unit also depends on `onekvm-extension-dedicated-ipc`.
+
+## Run the identity tests
+
+Run the migration and DAC tests in a user namespace with subordinate UID and
+GID mappings. They use Linux `setpriv` to check the frontend, Core, and another
+extension under separate identities.
+
+```sh
+TMPDIR=/tmp unshare --user --map-auto --map-root-user \
+  cargo test --locked runtime_identity::tests
+```
+
+For the no-ACL case, add `--mount` to `unshare`, mount a mode-0755 ramfs in
+that namespace, and set `ONEKVM_TEST_NO_ACL_DIR` to its mountpoint before
+running `cargo test --locked samba_gateway_needs_only_group_traversal_on_userdata`.
+
+On a runner without subordinate IDs, use `cargo test --locked --no-run` and
+run the resulting test executable as UID 0 in a disposable Linux environment.
+Pass `runtime_identity::tests` to run the identity suite. A namespace mapping
+only UID/GID 0 can run the privileged-runtime and transaction suites. The
+identity DAC assertions need the additional IDs so the kernel can distinguish
+the frontend and peer from Core.

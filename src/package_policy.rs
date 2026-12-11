@@ -129,7 +129,11 @@ pub(crate) fn prepare_download_root(root: &Path, status: &str) -> Result<(), Str
 }
 
 fn image_packages() -> Result<BTreeSet<String>, String> {
-    let status = fs::read_to_string(BASELINE)
+    image_packages_at(Path::new(BASELINE))
+}
+
+fn image_packages_at(baseline: &Path) -> Result<BTreeSet<String>, String> {
+    let status = fs::read_to_string(baseline)
         .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
     protected_packages(&status)
 }
@@ -266,12 +270,36 @@ pub(crate) fn offline_config(config: &Path, lists: &Path, cache: &Path) -> Resul
 }
 
 pub fn offline_install_arguments(
+    tmp: &Path,
+    cache: &Path,
+    local: &[PathBuf],
+    reinstall: bool,
+    info: &crate::ipk::PackageInfo,
+    status: &str,
+) -> Result<InstallPlan, String> {
+    offline_install_arguments_at(
+        tmp, cache, local, reinstall, info, status,
+        Path::new(BASELINE),
+        &InstallTrust {
+            info: Path::new(INFO),
+            lists: Path::new(crate::paths::OPKG_LISTS),
+            keys: PackageFeedKeys::default(),
+            runtime: privileged_runtime::Layout::default(),
+        },
+        offline_config,
+    )
+}
+
+fn offline_install_arguments_at(
     tmp: &std::path::Path,
     cache: &std::path::Path,
     local: &[std::path::PathBuf],
     reinstall: bool,
     info: &crate::ipk::PackageInfo,
     status: &str,
+    baseline: &Path,
+    trust: &InstallTrust<'_>,
+    configure: impl FnOnce(&Path, &Path, &Path) -> Result<(), String>,
 ) -> Result<InstallPlan, String> {
     let mut files = local.to_vec();
     for entry in fs::read_dir(cache).map_err(|error| error.to_string())? {
@@ -281,23 +309,18 @@ pub fn offline_install_arguments(
         }
     }
     if info.dependencies.iter().any(|dep| dep.name == OLED_DBUS_POLICY) {
-        let baseline = fs::read_to_string(BASELINE)
+        let baseline = fs::read_to_string(baseline)
             .map_err(|error| format!("read system-image package baseline: {error}; {UPDATE_HINT}"))?;
         if !installed_package(&baseline, OLED_DBUS_POLICY) || !installed_package(status, OLED_DBUS_POLICY) {
             return Err(format!("OLED requires {OLED_DBUS_POLICY} from the system image; {UPDATE_HINT}"));
         }
     }
-    let packages = checked_payloads(files, &image_packages()?)?;
-    let runtime = verify_install_payloads(&packages, local, info, status, &InstallTrust {
-        info: Path::new(INFO),
-        lists: Path::new(crate::paths::OPKG_LISTS),
-        keys: PackageFeedKeys::default(),
-        runtime: privileged_runtime::Layout::default(),
-    })?;
+    let packages = checked_payloads(files, &image_packages_at(baseline)?)?;
+    let runtime = verify_install_payloads(&packages, local, info, status, trust)?;
     let empty = tmp.join("empty-lists");
     fs::create_dir_all(&empty).map_err(|error| error.to_string())?;
     let config = tmp.join("offline.conf");
-    offline_config(&config, &empty, cache)?;
+    configure(&config, &empty, cache)?;
     let mut arguments = vec!["--conf".into(), config.to_string_lossy().into_owned()];
     if reinstall {
         arguments.push("--force-reinstall".into());
@@ -466,6 +489,77 @@ mod tests {
             output.write_all(b"\n").unwrap();
         }
         path
+    }
+
+    #[test]
+    fn offline_install_arguments_requires_release_authorization_before_writing_config() {
+        let root = std::env::temp_dir().join(format!("onekvm-offline-plan-{}", std::process::id()));
+        let cache = root.join("cache");
+        let tmp = root.join("tmp");
+        let trust_dir = root.join("trust");
+        let baseline = root.join("baseline");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir(&trust_dir).unwrap();
+        let status = "Package: musl\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n";
+        fs::write(&baseline, status).unwrap();
+        let trust = InstallTrust {
+            info: &trust_dir,
+            lists: &trust_dir,
+            keys: PackageFeedKeys::fixture(&trust_dir, "unused"),
+            runtime: privileged_runtime::Layout {
+                payload: root.join("runtime-payload"),
+                record: root.join("runtime-record"),
+                state: root.join("runtime-state"),
+                volatile: root.join("runtime-volatile"),
+                units: root.join("runtime-units"),
+            },
+        };
+        let frontend = "onekvm-extension-samba";
+        let mut info = crate::ipk::PackageInfo {
+            name: frontend.into(),
+            version: "1".into(),
+            architecture: "all".into(),
+            dependencies: Vec::new(),
+            manifest: crate::manifest::Manifest::default(),
+            payload_bytes: 0,
+            preview_icon_data_url: String::new(),
+        };
+        let frontend_ipk = fixture_with_control(&cache, "frontend.ipk", frontend, "1", "", None);
+        let configured = std::cell::Cell::new(false);
+        let configure = |config: &Path, lists: &Path, packages: &Path| {
+            configured.set(true);
+            assert_eq!(packages, cache);
+            assert!(lists.is_dir());
+            fs::write(config, "offline fixture").map_err(|err| err.to_string())
+        };
+
+        let runtime = privileged_runtime::PACKAGE;
+        info.manifest.privileged_runtime = Some(runtime.into());
+        info.dependencies = crate::ipk::parse_package_dependencies(runtime).unwrap();
+        let runtime_ipk = fixture_with_control(
+            &cache, "runtime.ipk", runtime, "1", "X-OneKVM-Privileged-Runtime: samba\n", None,
+        );
+        let result = offline_install_arguments_at(
+            &tmp, &cache, &[], false, &info, status, &baseline, &trust, configure,
+        );
+        let Err(error) = result else { panic!("unsigned privileged cache produced an install plan") };
+        assert_eq!(error, format!("image package public key {} is unavailable",
+            trust_dir.join("release-feed-public.asc").display()));
+        assert!(!configured.get());
+        assert!(!tmp.exists());
+
+        fs::remove_file(runtime_ipk).unwrap();
+        info.manifest.privileged_runtime = None;
+        info.dependencies.clear();
+        let plan = offline_install_arguments_at(
+            &tmp, &cache, &[], true, &info, status, &baseline, &trust, configure,
+        ).unwrap();
+        assert!(configured.get());
+        assert_eq!(plan.packages, BTreeSet::from([frontend.into()]));
+        assert_eq!(plan.arguments, ["--conf", tmp.join("offline.conf").to_str().unwrap(),
+            "--force-reinstall", "install", frontend_ipk.to_str().unwrap()]);
+        assert!(plan.runtime.is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
