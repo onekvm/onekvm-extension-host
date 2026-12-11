@@ -341,24 +341,41 @@ fn prepare_with_write(
             }
         }
     }
-    state::prepare_runtime_dirs_as(&manifest.id, target.0, target.1)?;
-    configure_core_access(manifest, &data, &sockets)?;
+    prepare_runtime_dirs(manifest, &data, &runtime, target)?;
     Ok(manifest.runtime_identity.map(|_| account))
 }
 
-fn configure_core_access(manifest: &Manifest, data: &Path, sockets: &Path) -> Result<(), String> {
+fn prepare_runtime_dirs(
+    manifest: &Manifest,
+    data: &Path,
+    runtime: &Path,
+    target: (u32, u32),
+) -> Result<(), String> {
+    let samba = manifest.id == crate::privileged_runtime::OWNER;
+    if samba && data.try_exists().map_err(|e| e.to_string())? {
+        // Remove the old host ACL before chmod changes its mask. This is
+        // also safe when the filesystem does not implement POSIX ACLs.
+        set_core_access(data, false, false)?;
+    }
+    // Core runs as uid:gid 0:0 without DAC override. Give only its group
+    // traversal to the manager's gateway mounts, without changing the
+    // frontend's private primary group or the ownership of its files.
+    let data_access = if samba && manifest.privileged_runtime.is_some() {
+        (0, 0o710)
+    } else {
+        (target.1, 0o750)
+    };
+    state::prepare_runtime_dirs_at(data, runtime, target, data_access)?;
+    configure_core_socket_access(manifest, &runtime.join("sockets"))
+}
+
+fn configure_core_socket_access(manifest: &Manifest, sockets: &Path) -> Result<(), String> {
     // Core runs as UID 0 with no DAC bypass. Give it access to routed
     // sockets, including sockets created later, while keeping the private
     // runtime GID on the directory and the settings file.
     let dedicated = manifest.runtime_identity.is_some();
     let routed = manifest.routes.iter().any(|route| route.backend == "unix");
-    set_core_access(sockets, true, dedicated && routed)?;
-    // Samba's root manager publishes its root-owned gateway mounts below
-    // app-data. Core needs to traverse the parent to serve virtual media.
-    if manifest.id == "samba" {
-        set_core_access(data, false, dedicated)?;
-    }
-    Ok(())
+    set_core_access(sockets, true, dedicated && routed)
 }
 
 fn user_acl(uid: u32, permissions: u16, group_permissions: u16, mask: u16) -> Vec<u8> {
@@ -791,6 +808,76 @@ mod tests {
     }
 
     #[test]
+    fn samba_gateway_needs_only_group_traversal_on_userdata() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let no_acl = std::env::var_os("ONEKVM_TEST_NO_ACL_DIR");
+        let root = no_acl.as_ref().map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("onekvm-samba-dac-{}", std::process::id()));
+        let data = root.join("samba");
+        let runtime = root.join("extensions/samba");
+        fs::create_dir_all(&data).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o750)).unwrap();
+        let directory = File::open(&data).unwrap();
+        set_owner(&directory, (698, 698)).unwrap();
+
+        if no_acl.is_some() {
+            let acl = user_acl(0, 1, 5, 5);
+            assert_eq!(unsafe {
+                libc::fsetxattr(directory.as_raw_fd(), ACL_ACCESS.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+            }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EOPNOTSUPP));
+            let old = (498, 499);
+            let migrated = data.join("migrated");
+            fs::write(&migrated, b"old frontend state").unwrap();
+            set_owner(&File::open(&migrated).unwrap(), old).unwrap();
+            set_owner(&directory, old).unwrap();
+            migrate(&data, old, (698, 698)).unwrap();
+            assert_eq!(fs::metadata(&migrated).unwrap().uid(), 698);
+            assert_eq!(fs::read(migrated).unwrap(), b"old frontend state");
+        } else {
+            // A previous host can have left this ACL on an ACL-capable image.
+            write_test_acl(&data, ACL_ACCESS, &user_acl(0, 1, 5, 5));
+        }
+
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "samba", "version": "0.1.0", "api_version": 2,
+            "runtime_identity": "dedicated", "privileged_runtime": "onekvm-samba-runtime"
+        })).unwrap();
+        let gateway = data.join("gateways");
+        fs::create_dir(&gateway).unwrap();
+        fs::set_permissions(&gateway, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(gateway.join("image.iso"), b"media").unwrap();
+        let private = data.join("private");
+        fs::write(&private, b"frontend state").unwrap();
+        set_owner(&File::open(&private).unwrap(), (698, 698)).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        for _ in 0..2 {
+            prepare_runtime_dirs(&manifest, &data, &runtime, (698, 698)).unwrap();
+            let metadata = fs::metadata(&data).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid(), metadata.mode() & 0o7777), (698, 0, 0o710));
+        }
+        if no_acl.is_none() {
+            assert_no_acl(&data, ACL_ACCESS);
+        }
+        let can_access = |uid: &str, gid: &str, expression: &str| {
+            Command::new("setpriv")
+                .args(["--bounding-set=-all", "--reuid", uid, "--regid", gid, "--clear-groups",
+                    "sh", "-c", expression, "sh"])
+                .arg(&data)
+                .status().unwrap().success()
+        };
+        assert!(can_access("0", "0", "test -r \"$1/gateways/image.iso\" && test ! -r \"$1\" && test ! -w \"$1\" && test ! -r \"$1/private\""));
+        assert!(can_access("698", "698", "test -w \"$1\" && test -r \"$1/private\""));
+        assert!(can_access("697", "697", "test ! -x \"$1\" && test ! -r \"$1/gateways/image.iso\""));
+        assert_eq!(fs::metadata(&private).unwrap().gid(), 698);
+        assert_eq!(fs::metadata(runtime.join("sockets")).unwrap().gid(), 698);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retrying_a_sealed_migration_clears_access_and_default_acls() {
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -855,7 +942,7 @@ mod tests {
             "routes": [{"path": "", "backend": "unix", "socket": "route.sock", "auth": "public"}]
         }))
         .unwrap();
-        configure_core_access(&manifest, &root, &sockets).unwrap();
+        configure_core_socket_access(&manifest, &sockets).unwrap();
         let socket = sockets.join("route.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let file = open_child(&File::open(&sockets).unwrap(), OsStr::new("route.sock")).unwrap();
@@ -880,7 +967,7 @@ mod tests {
             assert_eq!(status.status.success(), can_connect, "{uid}: {:?}", status);
         }
         manifest.routes.clear();
-        configure_core_access(&manifest, &root, &sockets).unwrap();
+        configure_core_socket_access(&manifest, &sockets).unwrap();
         assert_no_acl(&sockets, ACL_ACCESS);
         assert_no_acl(&sockets, ACL_DEFAULT);
         assert!(!connect("0").status.success());

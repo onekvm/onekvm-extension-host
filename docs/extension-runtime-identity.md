@@ -30,9 +30,13 @@ release with a dedicated-account-capable host still installed. Activate it
 with that host before downgrading the host itself. The host migrates the
 data back to the shared account when it next prepares the rollback runtime.
 
-Dedicated app-data and runtime configuration use the private group. For
-declared Unix routes, the socket directory also grants the Core service
-access to route sockets through a POSIX ACL. Route sockets should use mode
-`0660`. The host removes its directory ACL when the last Unix route is removed.
+Dedicated app-data and runtime configuration use the private group. The
+privileged Samba frontend keeps ownership of its app-data directory and
+uses mode `0710` with the root group there. Core can traverse to gateway
+mounts even when userdata has no ACL support. Samba's runtime config and
+frontend files keep their private group. For declared Unix routes, the socket
+directory on `/run` grants the Core service access through a POSIX ACL. Route
+sockets should use mode `0660`. The host removes its directory ACL when the last
+Unix route is removed.
 A dedicated extension with Unix routes or a separately packaged
 systemd unit also depends on `onekvm-extension-dedicated-ipc`.
