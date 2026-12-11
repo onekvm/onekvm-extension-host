@@ -979,7 +979,8 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>, packag
         memory::validate(&info.manifest.id, &info.manifest)?;
     }
     let mut snapshot = crate::transaction::Snapshot::begin(
-        &info.manifest.id, info.manifest.privileged_runtime.is_some(), packages,
+        &info.manifest.id, info.manifest.privileged_runtime.is_some(),
+        crate::transaction::Operation::Install(packages),
     )?;
     let preparation = (|| {
         if state.enabled && existing_install {
@@ -1053,9 +1054,13 @@ fn commit_installed_package(
         crate::runtime_image::validate_install(&installed, state.enabled)?;
         Ok(())
     })();
+    finish_install(&prep.snapshot, result)
+}
+
+fn finish_install(snapshot: &crate::transaction::Snapshot, result: Result<(), String>) -> Result<(), String> {
     match result {
-        Ok(()) => prep.snapshot.commit_install(),
-        Err(error) => crate::transaction::failed(&prep.snapshot, error),
+        Ok(()) => snapshot.commit_install(),
+        Err(error) => crate::transaction::failed(snapshot, error),
     }
 }
 
@@ -1194,7 +1199,7 @@ fn remove_transaction(id: &str, purge: bool) -> Result<(), String> {
     } else {
         None
     };
-    let mut snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some(), BTreeSet::new())?;
+    let mut snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some(), crate::transaction::Operation::Remove)?;
     let drift = runtime.as_ref().and_then(|runtime| runtime.drift.as_deref());
     let result = (|| {
         if let Some(error) = drift {
@@ -1233,9 +1238,13 @@ fn remove_transaction(id: &str, purge: bool) -> Result<(), String> {
         }
         Ok(())
     })();
+    finish_removal(&snapshot, result)
+}
+
+fn finish_removal(snapshot: &crate::transaction::Snapshot, result: Result<(), String>) -> Result<(), String> {
     match result {
         Ok(()) => snapshot.commit_removal(),
-        Err(error) => crate::transaction::failed(&snapshot, error),
+        Err(error) => crate::transaction::failed(snapshot, error),
     }
 }
 
@@ -1332,6 +1341,59 @@ mod tests {
     use super::{
         download_percent, parse_content_length, parse_output_percent, validate_local_upload_path,
     };
+
+    fn installed_record(package: &str) -> String {
+        format!("Package: {package}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\n")
+    }
+
+    #[test]
+    fn install_success_records_new_support_packages() {
+        use crate::transaction::{Operation, Snapshot};
+        let root = std::env::temp_dir().join(format!("onekvm-install-commit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        let base = installed_record("existing");
+        std::fs::write(&status, &base).unwrap();
+        let snapshot = Snapshot::test_fixture(
+            &root, "example", Operation::Install(["existing".into(), "support".into()].into()),
+            |_, _| panic!("install should not remove packages"),
+        );
+        std::fs::write(&status, format!("{base}{}", installed_record("support"))).unwrap();
+
+        super::finish_install(&snapshot, Ok(())).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("onekvm-extension-support/example.json")).unwrap(),
+            r#"["support"]"#,
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removal_success_releases_tracked_support_packages() {
+        use crate::transaction::{Operation, Snapshot};
+        let root = std::env::temp_dir().join(format!("onekvm-remove-commit-{}", std::process::id()));
+        let ledger = root.join("onekvm-extension-support/example.json");
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, br#"["support"]"#).unwrap();
+        let status = root.join("status");
+        let base = installed_record("existing");
+        let retained = format!("{base}{}", installed_record("support"));
+        std::fs::write(&status, format!("{retained}{}", installed_record("onekvm-extension-example"))).unwrap();
+        let snapshot = Snapshot::test_fixture(&root, "example", Operation::Remove, |directory, packages| {
+            assert_eq!(packages, &["support".into()].into());
+            let root = directory.parent().unwrap().parent().unwrap();
+            std::fs::write(root.join("status"), installed_record("existing")).unwrap();
+            Ok(())
+        });
+        std::fs::write(&status, retained).unwrap();
+
+        super::finish_removal(&snapshot, Ok(())).unwrap();
+
+        assert_eq!(std::fs::read_to_string(status).unwrap(), base);
+        assert!(!ledger.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn new_installation_honors_enable_choice_and_legacy_defaults() {

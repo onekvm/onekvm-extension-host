@@ -237,7 +237,10 @@ Uninstall removes unused support packages recorded as newly installed for the
 extension in the active opkg database. Packages already present at install time,
 and packages another installed package still needs, are retained. An older
 installation or a rebuilt slot database can lack that record. Its support
-packages are retained.
+packages are retained. If committed support cleanup fails, the host logs
+the pending finalization in the system journal and retries it before the next
+transaction. You can still use the host and manage extensions while that
+cleanup is pending.
 
 ## Native browser views
 

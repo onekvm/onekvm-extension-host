@@ -82,7 +82,7 @@ fn run_host() -> Result<(), Box<dyn std::error::Error>> {
     // Core restart, which restarts this host. That job recovered interrupted
     // transactions before it started and needs this host to finish, so do not
     // wait for it.
-    match sys::try_with_startup_write_lock(|| transaction::recover_all(false)) {
+    match sys::try_with_startup_write_lock(transaction::recover_startup) {
         Err(err) if err == sys::BUSY => {
             eprintln!("extension host: a package job is running; skipping startup recovery");
         }

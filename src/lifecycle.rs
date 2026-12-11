@@ -190,7 +190,7 @@ pub fn activate(id: &str, version: &str) -> Result<(), String> {
         if state.active_version == extension.manifest.version {
             return Ok(());
         }
-        let mut snapshot = crate::transaction::Snapshot::begin(id, extension.manifest.privileged_runtime.is_some(), Default::default())?;
+        let mut snapshot = crate::transaction::Snapshot::begin(id, extension.manifest.privileged_runtime.is_some(), crate::transaction::Operation::Change)?;
         let result = (|| {
             disable_unlocked(id)?;
             host::stop_extension_runtime(id)?;
