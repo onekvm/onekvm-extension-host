@@ -195,7 +195,7 @@ fn database(data: &[u8]) -> Result<BTreeMap<String, Package>, String> {
     }
     Ok(result)
 }
-fn inventory() -> Result<Vec<Plugin>, String> {
+fn inventory(prepared: Option<&[Plugin]>) -> Result<Vec<Plugin>, String> {
     let mut plugins = Vec::new();
     for entry in fs::read_dir(paths::APPS_ROOT).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -203,8 +203,13 @@ fn inventory() -> Result<Vec<Plugin>, String> {
         if !paths::valid_id(&id) || !entry.path().is_dir() {
             continue;
         }
+        let active = crate::package_policy::extension_installed(&id)?;
+        if !active && !prepared.is_some_and(|plugins| plugins.iter().any(|plugin| plugin.id == id)) {
+            continue;
+        }
         let state = state::read_state(&id)?;
-        let installed = manifest::load_installed(&id, &state.active_version)?;
+        let installed = manifest::load_saved_payload(&id, &state.active_version)?
+            .ok_or_else(|| format!("extension {id} version {:?} is missing", state.active_version))?;
         let m = installed.manifest;
         let deps =
             control::installed_package_dependencies(&format!("onekvm-extension-{id}"), &m.version);
@@ -220,18 +225,6 @@ fn inventory() -> Result<Vec<Plugin>, String> {
     Ok(plugins)
 }
 
-fn version_matches(version: &str, compare: &str, required: &str) -> bool {
-    let ordering = control::compare_versions(version, required);
-    match compare {
-        "" => true,
-        "=" => ordering.is_eq(),
-        ">=" => !ordering.is_lt(),
-        "<=" => !ordering.is_gt(),
-        ">" | ">>" => ordering.is_gt(),
-        "<" | "<<" => ordering.is_lt(),
-        _ => false,
-    }
-}
 fn is_kernel_package(name: &str) -> bool {
     name.starts_with("onekvm-kernel-module-")
         || name == "onekvm-kernel-modules-base"
@@ -324,7 +317,7 @@ fn missing(plan: &Plan) -> Vec<Value> {
                         .find(|p| p.provides.split(',').any(|s| s.trim() == dep.name))
                 });
                 if let Some(value) =
-                    candidate.filter(|p| version_matches(&p.version, &dep.compare, &dep.version))
+                    candidate.filter(|p| control::version_matches(&p.version, &dep.compare, &dep.version))
                 {
                     found = Some((dep.name.clone(), value));
                     break;
@@ -771,7 +764,7 @@ fn prepare(filename: &str, allow_untrusted: bool) -> Result<Value, String> {
         return Err("target system does not support installing plugin packages before startup; use a bundle with plugin-update support".into());
     }
     let source_slot = slot()?;
-    let plugins = inventory()?;
+    let plugins = inventory(None)?;
     let mut baseline = database(&image.cat("usr/share/onekvm/opkg-baseline/status")?)?;
     if changed {
         for (name, package) in &mut baseline {
@@ -1034,7 +1027,7 @@ fn arm(id: &str) -> Result<Value, String> {
     {
         return Err("the running system changed; prepare the update again".into());
     }
-    plan.plugins = inventory()?;
+    plan.plugins = inventory(None)?;
     plan.retained = database(&fs::read("/var/lib/opkg/status").map_err(|e| e.to_string())?)?;
     if !missing(&plan).is_empty() {
         save(&plan)?;
@@ -1670,7 +1663,7 @@ fn boot() -> Result<Value, String> {
                     continue;
                 }
                 if let Some(p) = plan.retained.get(&dep.name) {
-                    if version_matches(&p.version, &dep.compare, &dep.version)
+                    if control::version_matches(&p.version, &dep.compare, &dep.version)
                         && needed.insert(dep.name.clone())
                     {
                         queue.push(p.depends.clone());

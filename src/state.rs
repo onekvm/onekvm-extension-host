@@ -190,22 +190,33 @@ fn disable_conflicting_cloud_provider_states() -> Result<(), String> {
 
 pub fn prepare_runtime_dirs(id: &str) -> Result<(), String> {
     let (uid, gid) = sys::runtime_ids()?;
-    prepare_runtime_dirs_as(id, uid, gid)
+    prepare_runtime_dirs_at(
+        &Path::new(paths::APP_DATA_ROOT).join(id),
+        &Path::new(paths::RUNTIME_ROOT).join(id),
+        (uid, gid),
+        (gid, 0o750),
+    )
 }
 
-pub fn prepare_runtime_dirs_as(id: &str, uid: u32, gid: u32) -> Result<(), String> {
-    fs::create_dir_all(paths::RUNTIME_ROOT).map_err(|e| e.to_string())?;
-    set_mode_if_needed(Path::new(paths::RUNTIME_ROOT), 0o755)?;
+pub(crate) fn prepare_runtime_dirs_at(
+    data: &Path,
+    runtime: &Path,
+    (uid, gid): (u32, u32),
+    (data_gid, data_mode): (u32, u32),
+) -> Result<(), String> {
+    let runtime_root = runtime.parent().ok_or("missing runtime directory parent")?;
+    fs::create_dir_all(runtime_root).map_err(|e| e.to_string())?;
+    set_mode_if_needed(runtime_root, 0o755)?;
     let euid = unsafe { libc::geteuid() } as u32;
     let directories = [
-        (Path::new(paths::APP_DATA_ROOT).join(id), uid),
-        (Path::new(paths::RUNTIME_ROOT).join(id), euid),
-        (Path::new(paths::RUNTIME_ROOT).join(id).join("sockets"), uid),
+        (data.to_owned(), uid, data_gid, data_mode),
+        (runtime.to_owned(), euid, gid, 0o750),
+        (runtime.join("sockets"), uid, gid, 0o750),
     ];
-    for (path, owner) in directories {
+    for (path, owner, group, mode) in directories {
         let _write = if path.starts_with(paths::APP_DATA_ROOT)
             && !fs::metadata(&path).is_ok_and(|meta| {
-                meta.is_dir() && meta.uid() == owner && meta.gid() == gid && meta.mode() & 0o7777 == 0o750
+                meta.is_dir() && meta.uid() == owner && meta.gid() == group && meta.mode() & 0o7777 == mode
             })
         {
             Some(crate::storage::begin_write()?)
@@ -213,7 +224,7 @@ pub fn prepare_runtime_dirs_as(id: &str, uid: u32, gid: u32) -> Result<(), Strin
             None
         };
         fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-        ensure_directory_permissions(&path, owner, gid, euid, 0o750)?;
+        ensure_directory_permissions(&path, owner, group, euid, mode)?;
     }
     Ok(())
 }

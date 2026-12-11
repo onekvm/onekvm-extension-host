@@ -14,6 +14,8 @@ use crate::paths;
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[allow(dead_code)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged_runtime: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub manifest_version: i32,
     pub id: String,
@@ -585,12 +587,30 @@ pub fn load_installed(id: &str, version: &str) -> Result<Installed, String> {
 /// Only absent payloads are optional. Invalid manifests and access errors must
 /// still block recovery rather than silently discarding a usable snapshot.
 pub fn load_installed_optional(id: &str, version: &str) -> Result<Option<Installed>, String> {
+    load_registered_payload(Path::new(paths::APPS_ROOT), Path::new(crate::package_policy::STATUS), id, version)
+}
+
+fn load_registered_payload(apps: &Path, status: &Path, id: &str, version: &str) -> Result<Option<Installed>, String> {
+    if !version.is_empty() && !paths::valid_version(version) {
+        return Err(format!("invalid extension version {version:?}"));
+    }
+    if !crate::package_policy::extension_installed_at(status, id)? {
+        return Ok(None);
+    }
+    load_installed_at(apps, id, version)
+}
+
+/// Used for teardown and by the prepared A/B update before restoring ownership.
+pub(crate) fn load_saved_payload(id: &str, version: &str) -> Result<Option<Installed>, String> {
     load_installed_at(Path::new(paths::APPS_ROOT), id, version)
 }
 
 /// Restore a version removed by a system image upgrade. A corrupt or unreadable
 /// active manifest must still fail instead of silently selecting another version.
 pub fn load_installed_or_latest(id: &str, version: &str) -> Result<Option<Installed>, String> {
+    if !crate::package_policy::extension_installed(id)? {
+        return Ok(None);
+    }
     load_installed_or_latest_at(Path::new(paths::APPS_ROOT), id, version)
 }
 
@@ -644,6 +664,9 @@ fn load_installation_root(
 }
 
 pub fn installed_versions(id: &str) -> Result<Vec<String>, String> {
+    if !crate::package_policy::extension_installed(id)? {
+        return Ok(Vec::new());
+    }
     installed_versions_at(Path::new(paths::APPS_ROOT), id)
 }
 
@@ -729,6 +752,25 @@ mod installed_restore_tests {
         assert!(load_installed_or_latest_at(&apps, "nanokvm-oled", "../invalid").is_err());
         fs::remove_dir_all(apps).unwrap();
     }
+
+    #[test]
+    fn shared_payload_requires_active_slot_ownership_for_debug_and_release() {
+        let root = std::env::temp_dir().join(format!("onekvm-slot-ownership-{}", std::process::id()));
+        let apps = root.join("apps");
+        let slot_status = root.join("status");
+        let payload = install(&apps, "1.9.24");
+        for package_version in ["1.9.24-r0+debug", "1.9.24-r0"] {
+            let record = format!("Package: onekvm-extension-nanokvm-oled\nVersion: {package_version}\nArchitecture: all\nStatus: install ok installed\n\n");
+            fs::write(&slot_status, &record).unwrap();
+            assert!(load_registered_payload(&apps, &slot_status, "nanokvm-oled", "").unwrap().is_some());
+            fs::write(&slot_status, "Package: base-files\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\n").unwrap();
+            assert!(load_registered_payload(&apps, &slot_status, "nanokvm-oled", "").unwrap().is_none());
+            assert!(payload.exists());
+            fs::write(&slot_status, record).unwrap();
+            assert!(load_registered_payload(&apps, &slot_status, "nanokvm-oled", "").unwrap().is_some());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 pub fn decode_manifest(data: &[u8]) -> Result<Manifest, String> {
@@ -784,6 +826,7 @@ pub fn runtime_architecture() -> String {
 }
 
 fn validate_manifest(value: &Manifest) -> Result<(), String> {
+    crate::privileged_runtime::validate_manifest(value)?;
     if !(0..=2).contains(&value.manifest_version) {
         return Err(format!(
             "unsupported manifest version {}",

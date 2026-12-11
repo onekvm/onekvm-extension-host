@@ -80,6 +80,9 @@ pub fn holders() -> Result<Vec<Holder>, String> {
                 {
                     continue;
                 }
+                if !crate::package_policy::extension_installed(&id)? {
+                    continue;
+                }
                 let state = state::read_state(&id)?;
                 if !state.enabled {
                     continue;

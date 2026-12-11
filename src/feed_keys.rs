@@ -1,6 +1,7 @@
 //! Public keys explicitly trusted by the administrator when saving a source.
 //! opkg uses a shared keyring; rebuild its runtime copy from image keys and
 //! enabled sources so deleting a source never leaves a permanent trust anchor.
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -199,6 +200,121 @@ fn prepare_keyring_at(
         sys::atomic_write(&runtime.join(name), &data, 0o600)?;
     }
     Ok(())
+}
+
+const RELEASE_FINGERPRINT: &str = "6D7020C0B930CAB9AEF1DA6DC5172AB01B71E0DD";
+
+pub struct PackageFeedKeys<'a> {
+    directory: &'a Path,
+    release_fingerprint: &'a str,
+}
+
+impl Default for PackageFeedKeys<'static> {
+    fn default() -> Self {
+        Self {
+            directory: Path::new("/etc/opkg/gpg"),
+            release_fingerprint: RELEASE_FINGERPRINT,
+        }
+    }
+}
+
+// Only verification of a release signature can construct this proof.
+pub struct ReleasePackages(BTreeSet<String>);
+
+impl ReleasePackages {
+    pub fn covers(&self, digest: &str) -> bool {
+        self.0.contains(digest)
+    }
+}
+
+impl<'a> PackageFeedKeys<'a> {
+    #[cfg(test)]
+    pub(crate) fn fixture(directory: &'a Path, release_fingerprint: &'a str) -> Self {
+        Self { directory, release_fingerprint }
+    }
+
+    pub fn verify_image(&self, lists: &Path, wanted: &BTreeSet<String>) -> Result<(), String> {
+        let release = self.directory.join("release-feed-public.asc");
+        let build = self.directory.join("feed-public.asc");
+        if signed_package_hashes(lists, &[&release, &build], None, wanted)? != *wanted {
+            return Err("extension support packages must come from an image-trusted OneKVM package feed".into());
+        }
+        Ok(())
+    }
+
+    pub fn verify_release(&self, lists: &Path, wanted: &BTreeSet<String>) -> Result<ReleasePackages, String> {
+        let release = self.directory.join("release-feed-public.asc");
+        let found = signed_package_hashes(lists, &[&release], Some(self.release_fingerprint), wanted)?;
+        if found != *wanted {
+            return Err(crate::privileged_runtime::RELEASE_FEED_REQUIRED.into());
+        }
+        Ok(ReleasePackages(found))
+    }
+}
+
+fn valid_index_signature(status: &str, primary_fingerprint: Option<&str>) -> bool {
+    if status.lines().any(|line| matches!(
+        line.strip_prefix("[GNUPG:] ").and_then(|record| record.split_ascii_whitespace().next()),
+        Some("BADSIG" | "ERRSIG" | "NO_PUBKEY" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG")
+    )) {
+        return false;
+    }
+    status.lines().filter_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG ")).any(|record| {
+        let fields: Vec<_> = record.split_ascii_whitespace().collect();
+        fields.get(6..9) == Some(&["19", "8", "00"][..]) &&
+            primary_fingerprint.is_none_or(|expected| {
+                fields.get(9).or_else(|| fields.first()) == Some(&expected)
+            })
+    })
+}
+
+fn signed_package_hashes(
+    lists: &Path,
+    keys: &[&Path],
+    primary_fingerprint: Option<&str>,
+    wanted: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let home = TempHome::new(&std::env::temp_dir())?;
+    for key in keys {
+        if !root_owned_source(key) {
+            return Err(format!("image package public key {} is unavailable", key.display()));
+        }
+        let output = gpg(&home.0).arg("--import").arg(key).output()
+            .map_err(|err| format!("import image package public key: {err}"))?;
+        if !output.status.success() {
+            return Err(format!("cannot import image package public key {}", key.display()));
+        }
+    }
+    let staged = home.0.join("Packages");
+    let signature = home.0.join("Packages.asc");
+    let mut found = BTreeSet::new();
+    for entry in fs::read_dir(lists).map_err(|err| err.to_string())? {
+        let index = entry.map_err(|err| err.to_string())?.path();
+        if index.extension().and_then(|suffix| suffix.to_str()) != Some("asc") {
+            continue;
+        }
+        let Ok(data) = fs::read(index.with_extension("")) else { continue };
+        let text = String::from_utf8_lossy(&data);
+        let candidates: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("SHA256sum: "))
+            .filter(|hash| wanted.contains(*hash)).collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        fs::write(&staged, &data).map_err(|err| err.to_string())?;
+        fs::copy(&index, &signature).map_err(|err| err.to_string())?;
+        let output = gpg(&home.0)
+            .args(["--trust-model", "always", "--no-auto-key-retrieve", "--status-fd", "1", "--verify"])
+            .arg(&signature).arg(&staged).output()
+            .map_err(|err| format!("verify OneKVM release package index: {err}"))?;
+        let status = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() && valid_index_signature(&status, primary_fingerprint) {
+            found.extend(candidates.into_iter().map(str::to_owned));
+        }
+        if found == *wanted {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 struct TempHome(PathBuf);

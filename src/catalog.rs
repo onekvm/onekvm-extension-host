@@ -614,6 +614,9 @@ pub fn extension_running(id: &str, manifest: &Manifest, enabled: bool) -> bool {
     if !enabled || manifest.is_environment() {
         return false;
     }
+    if manifest.privileged_runtime.is_some() {
+        return crate::privileged_runtime::is_running();
+    }
     if command_only_extension(manifest) || !resident_service_expected(manifest) {
         return true;
     }
@@ -681,6 +684,7 @@ fn catalog_fingerprint() -> Result<String, String> {
 }
 
 fn write_fingerprint(hash: &mut Sha256) -> Result<(), String> {
+    fingerprint_path(hash, Path::new(crate::package_policy::STATUS))?;
     fingerprint_path(hash, Path::new(paths::CONTRIBUTIONS_GENERATION))?;
     fingerprint_path(hash, Path::new(paths::GENERATION_PATH))?;
     fingerprint_path(hash, Path::new(paths::APPS_ROOT))?;

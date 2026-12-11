@@ -20,7 +20,7 @@ use crate::ipks::{inspect_ipks, is_ipks};
 use crate::lifecycle;
 use crate::manifest::{installed_versions, load_installed};
 use crate::memory;
-use crate::paths;
+use crate::{paths, privileged_runtime};
 use crate::state::{read_state, write_state};
 use crate::sys;
 
@@ -261,6 +261,7 @@ fn inspect_local_upload(filename: &str) -> Result<InspectedUpload, String> {
     if !bundle {
         crate::ipks::require_unsigned_development()?;
         let info = inspect_ipk(filename, "", &architectures, None)?;
+        privileged_runtime::require_release_feed(&info.manifest)?;
         if info.manifest.runtime_image.is_some() {
             return Err("runtime images require a publisher-signed IPKS or a signed feed".into());
         }
@@ -294,6 +295,9 @@ fn inspect_local_upload(filename: &str) -> Result<InspectedUpload, String> {
 }
 
 pub fn resolve_extension_package(name: &str) -> Result<String, String> {
+    if name == privileged_runtime::PACKAGE {
+        return Err("Install the Samba frontend from the OneKVM release-signed feed to install onekvm-samba-runtime as its dependency".into());
+    }
     if paths::valid_package_name(name) {
         return Ok(name.to_owned());
     }
@@ -497,10 +501,16 @@ pub fn install_package(name: &str) -> Result<(), String> {
     install_package_with_options(name, true, 0, None)
 }
 
+pub(crate) fn install_job_active() -> bool {
+    lock_progress().active
+}
+
 pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
-    crate::network_policy::require("extensions")?;
     let package_name = resolve_extension_package(name)?;
-    start_install_job(&package_name, size_bytes, enable_after_install)?;
+    crate::network_policy::require("extensions")?;
+    start_install_job(&package_name, size_bytes, move |package| {
+        install_package_job(package, size_bytes, enable_after_install)
+    })?;
     if wait {
         join_install_job()
     } else {
@@ -508,7 +518,11 @@ pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, ena
     }
 }
 
-fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
+fn start_install_job(
+    package_name: &str,
+    size_bytes: u64,
+    install: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let mut job = job_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -519,6 +533,10 @@ fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: 
         }
         let _ = handle.join();
     }
+    // A marketplace request already owns the flock. Keep that same lock in
+    // the install thread, including after an asynchronous reply.
+    let package = package_name.to_owned();
+    let run = sys::inherit_manager_lock(move || install(&package))?;
     {
         let mut progress = lock_progress();
         if progress.active {
@@ -537,9 +555,8 @@ fn start_install_job(package_name: &str, size_bytes: u64, enable_after_install: 
             log_truncated: false,
         };
     }
-    let package = package_name.to_owned();
     *job = Some(thread::spawn(move || {
-        let result = install_package_job(&package, size_bytes, enable_after_install);
+        let result = run();
         let mut progress = lock_progress();
         progress.active = false;
         match &result {
@@ -586,7 +603,8 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
     set_progress("prepare", None, 0, size_bytes, "Refreshing package lists");
     crate::feed::refresh_if_stale()?;
     sys::with_lock(|| {
-        crate::transaction::recover_all(true)?;
+        crate::transaction::recover_for_install(&crate::transaction::Layout::default())?;
+        let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
         fs::create_dir_all(paths::OPKG_CACHE).map_err(|e| e.to_string())?;
         if size_bytes > paths::MAX_LOCAL_IPK {
             require_feed_space(paths::OPKG_CACHE, size_bytes)?;
@@ -604,11 +622,11 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
             crate::feed_mirrors::download(|| {
                 reset_directory(&cache)?;
                 reset_directory(&tmp)?;
-                run_opkg_progress(
+                download_with_opkg(
                     &tmp,
                     &cache,
+                    &opkg_status,
                     &["--download-only", "install", package_name],
-                    "download",
                     size_bytes,
                 )
             })?;
@@ -628,27 +646,20 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
                 // already allocated, so reserve the installed files and backup.
                 require_feed_space(paths::OPKG_CACHE, info.payload_bytes.saturating_add(rollback_bytes))?;
             }
-            let arguments =
-                crate::package_policy::offline_install_arguments(&tmp, &cache, &[], false)?;
+            let plan = crate::package_policy::offline_install_arguments(
+                &tmp, &cache, &[], false, &info, &opkg_status,
+            )?;
             log_install_message("Saving previous extension state");
-            let prep = prepare_installed_upgrade(&info, enable_after_install)?;
+            let prep = prepare_installed_upgrade(&info, enable_after_install, plan.packages)?;
             set_progress(
-                "install",
-                Some(0),
-                downloaded,
-                size_bytes.max(downloaded),
-                "Installing packages",
+                "install", Some(0), downloaded, size_bytes.max(downloaded), "Installing packages",
             );
-            if let Err(err) = run_opkg_progress(
-                &tmp,
-                &cache,
-                &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
-                "install",
-                0,
-            ) {
-                return crate::transaction::failed(&prep.snapshot, err);
-            }
-            commit_installed_package(&info, prep)
+            commit_installed_package(prep, || {
+                run_opkg_progress(
+                    &tmp, &cache, &plan.arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+                    "install", 0,
+                )
+            }, |prep| activate_installed_package(&info, prep, plan.runtime.as_ref()))
         })();
         let _ = fs::remove_dir_all(&cache);
         let _ = fs::remove_dir_all(&tmp);
@@ -669,14 +680,7 @@ fn require_feed_space(path: &str, bytes: u64) -> Result<(), String> {
 fn inspect_cached_extension(cache: &Path, package_name: &str) -> Result<PackageInfo, String> {
     let architectures = opkg_architectures()?;
     let mut last_err = "downloaded package not found in cache".to_string();
-    let Ok(entries) = fs::read_dir(cache) else {
-        return Err(last_err);
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("ipk") {
-            continue;
-        }
+    for path in crate::package_policy::cached_ipks(cache)? {
         match inspect_ipk(path.to_str().unwrap_or_default(), "", &architectures, None) {
             Ok(info) if info.name == package_name => return Ok(info),
             Ok(_) => continue,
@@ -686,7 +690,29 @@ fn inspect_cached_extension(cache: &Path, package_name: &str) -> Result<PackageI
     Err(format!("reject extension package: {last_err}"))
 }
 
-pub(crate) fn run_opkg_progress(
+fn download_with_opkg(
+    tmp: &Path,
+    cache: &Path,
+    status: &str,
+    args: &[&str],
+    total_bytes: u64,
+) -> Result<(), String> {
+    let root = unique_temp_dir("/run/onekvm", "opkg-download-")?;
+    let result = (|| {
+        crate::package_policy::prepare_download_root(&root, status)?;
+        let mut options = vec![
+            "--offline-root",
+            root.to_str().ok_or("invalid opkg download path")?,
+            "--host-cache-dir",
+        ];
+        options.extend_from_slice(args);
+        run_opkg_progress(tmp, cache, &options, "download", total_bytes)
+    })();
+    let _ = fs::remove_dir_all(&root);
+    result
+}
+
+fn run_opkg_progress(
     tmp: &Path,
     cache: &Path,
     args: &[&str],
@@ -911,7 +937,7 @@ pub fn install_local_path(filename: &str, enable_after_install: Option<bool>) ->
 fn install_upload_unlocked(filename: &str, enable_after_install: Option<bool>) -> Result<(), String> {
     let value = inspect_local_upload(filename)?;
     crate::package_policy::validate_local_packages(value.packages.keys().map(String::as_str))?;
-    crate::transaction::recover_all(true)?;
+    crate::transaction::recover_for_install(&crate::transaction::Layout::default())?;
     lifecycle::migrate_legacy_layout()
         .map_err(|err| format!("migrate extension configuration: {err}"))?;
     install_validated_unlocked(&value.info, &value.paths, enable_after_install)
@@ -933,8 +959,14 @@ fn enabled_after_install(manifest: &crate::manifest::Manifest, state: &crate::st
     requested.unwrap_or_else(|| crate::state::starts_enabled(manifest))
 }
 
-fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Result<UpgradePrep, String> {
+fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>, packages: BTreeSet<String>) -> Result<UpgradePrep, String> {
     host::validate_device_variant(&info.manifest)?;
+    if info.manifest.id == privileged_runtime::OWNER && info.manifest.privileged_runtime.is_none() {
+        let layout = privileged_runtime::Layout::default();
+        if layout.record.exists() {
+            return Err("uninstall the current Samba extension before installing a version without its privileged runtime".into());
+        }
+    }
     // An uninstall keeps settings but removes the installed versions. Such a
     // new install must honor the checkbox instead of an old disabled record.
     let existing_install = paths::state_path(&info.manifest.id).exists()
@@ -944,13 +976,16 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Res
     if !existing_install && enabled_after_install {
         memory::validate(&info.manifest.id, &info.manifest)?;
     }
-    let was_running = state.enabled
-        || crate::sandbox::is_active(&paths::unit_name(&info.manifest.id))
-        || crate::sandbox::is_active(&paths::helper_unit(&info.manifest.id));
-    let mut snapshot = crate::transaction::Snapshot::begin(&info.manifest.id)?;
+    let mut snapshot = crate::transaction::Snapshot::begin(
+        &info.manifest.id, info.manifest.privileged_runtime.is_some(),
+        crate::transaction::Operation::Install(packages),
+    )?;
     let preparation = (|| {
-        if was_running {
+        if state.enabled && existing_install {
             lifecycle::disable_unlocked(&info.manifest.id)?;
+        }
+        if info.manifest.privileged_runtime.is_some() {
+            privileged_runtime::stop(&info.manifest.id)?;
         }
         host::stop_declared_service_units(&info.manifest, false)?;
         host::stop_extension_runtime(&info.manifest.id)?;
@@ -967,53 +1002,72 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Res
     })
 }
 
-fn commit_installed_package(info: &PackageInfo, prep: UpgradePrep) -> Result<(), String> {
-    let result = (|| {
-        log_install_message("Validating installed extension");
-        let installed = load_installed(&info.manifest.id, &info.manifest.version)
-            .map_err(|e| format!("installed extension failed validation: {e}"))?;
-        if installed.manifest.runtime_image != info.manifest.runtime_image {
-            return Err("installed runtime image declaration differs from the authenticated package".into());
-        }
-        if installed.manifest.runtime_identity != info.manifest.runtime_identity {
-            return Err("installed runtime identity differs from the authenticated package".into());
-        }
-        if installed.manifest.continuous_write() != info.manifest.continuous_write()
-            || installed.manifest.transaction_write() != info.manifest.transaction_write()
-            || installed.manifest.settings_output != info.manifest.settings_output
-        {
-            return Err("installed storage permission differs from the authenticated package".into());
-        }
-        crate::runtime_image::record_authenticated(&info.manifest)?;
-        if !info.manifest.kernel_modules.is_empty() {
-            sys::run(paths::DEPMOD, &["-a".into()])?;
-        }
-        let mut state = prep.state.clone();
-        if state.active_version != info.manifest.version {
-            state.active_version = info.manifest.version.clone();
-            state.revision += 1;
-        }
-        state.enabled = prep.enabled_after_install;
-        crate::state::normalize_environment(&info.manifest, &mut state);
-        write_state(&info.manifest.id, &state)?;
-        if state.enabled {
-            log_install_message("Activating extension");
-            lifecycle::enable_unlocked(&info.manifest.id)?;
-            log_install_message("Checking extension startup");
-            lifecycle::check_started(&info.manifest.id)?;
-        } else if crate::runtime_identity::is_managed(&installed.manifest) {
-            crate::dbus_client::reconcile(&installed.manifest.id, state.revision)?;
-        }
-        crate::runtime_image::validate_install(&installed, state.enabled)?;
-        Ok(())
-    })();
-    match result {
+fn commit_installed_package(
+    mut prep: UpgradePrep,
+    install: impl FnOnce() -> Result<(), String>,
+    activate: impl FnOnce(&UpgradePrep) -> Result<(), String>,
+) -> Result<(), String> {
+    let installed = install();
+    // opkg can install dependencies before reporting a failed installation.
+    let remembered = prep.snapshot.remember_installed_support();
+    match installed.and(remembered).and_then(|()| activate(&prep)) {
         Ok(()) => prep.snapshot.commit(),
         Err(error) => crate::transaction::failed(&prep.snapshot, error),
     }
 }
 
+fn activate_installed_package(
+    info: &PackageInfo,
+    prep: &UpgradePrep,
+    runtime: Option<&privileged_runtime::Runtime>,
+) -> Result<(), String> {
+    log_install_message("Validating installed extension");
+    let installed = load_installed(&info.manifest.id, &info.manifest.version)
+        .map_err(|e| format!("installed extension failed validation: {e}"))?;
+    if installed.manifest.runtime_image != info.manifest.runtime_image {
+        return Err("installed runtime image declaration differs from the authenticated package".into());
+    }
+    if installed.manifest.runtime_identity != info.manifest.runtime_identity {
+        return Err("installed runtime identity differs from the authenticated package".into());
+    }
+    if installed.manifest.continuous_write() != info.manifest.continuous_write()
+        || installed.manifest.transaction_write() != info.manifest.transaction_write()
+        || installed.manifest.settings_output != info.manifest.settings_output
+    {
+        return Err("installed storage permission differs from the authenticated package".into());
+    }
+    if installed.manifest.privileged_runtime != info.manifest.privileged_runtime {
+        return Err("installed privileged runtime declaration differs from the authenticated package".into());
+    }
+    if let Some(runtime) = runtime {
+        privileged_runtime::apply(runtime)?;
+    }
+    crate::runtime_image::record_authenticated(&info.manifest)?;
+    if !info.manifest.kernel_modules.is_empty() {
+        sys::run(paths::DEPMOD, &["-a".into()])?;
+    }
+    let mut state = prep.state.clone();
+    if state.active_version != info.manifest.version {
+        state.active_version = info.manifest.version.clone();
+        state.revision += 1;
+    }
+    state.enabled = prep.enabled_after_install;
+    crate::state::normalize_environment(&info.manifest, &mut state);
+    write_state(&info.manifest.id, &state)?;
+    if state.enabled {
+        log_install_message("Activating extension");
+        lifecycle::enable_unlocked(&info.manifest.id)?;
+        log_install_message("Checking extension startup");
+        lifecycle::check_started(&info.manifest.id)?;
+    } else if crate::runtime_identity::is_managed(&installed.manifest) {
+        crate::dbus_client::reconcile(&installed.manifest.id, state.revision)?;
+    }
+    crate::runtime_image::validate_install(&installed, state.enabled)?;
+    Ok(())
+}
+
 fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_after_install: Option<bool>) -> Result<(), String> {
+    let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
     let cache = unique_temp_dir(paths::OPKG_CACHE, "local-cache-")?;
     let tmp = unique_temp_dir(paths::OPKG_CACHE, "local-tmp-")?;
     let result = (|| {
@@ -1025,29 +1079,37 @@ fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_
             crate::feed_mirrors::download(|| {
                 reset_directory(&cache)?;
                 reset_directory(&tmp)?;
-                run_opkg_progress(&tmp, &cache, &download, "download", 0)
+                download_with_opkg(&tmp, &cache, &opkg_status, &download, 0)
             })?;
         }
-        let arguments =
-            crate::package_policy::offline_install_arguments(&tmp, &cache, filenames, true)?;
-        let prep = prepare_installed_upgrade(info, enable_after_install)?;
-        if let Err(err) = run_opkg_progress(
-            &tmp,
-            &cache,
-            &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
-            "install",
-            0,
-        ) {
-            return crate::transaction::failed(&prep.snapshot, err);
-        }
-        commit_installed_package(info, prep)
+        let plan = crate::package_policy::offline_install_arguments(
+            &tmp, &cache, filenames, true, info, &opkg_status,
+        )?;
+        let prep = prepare_installed_upgrade(info, enable_after_install, plan.packages)?;
+        commit_installed_package(prep, || {
+            run_opkg_progress(
+                &tmp, &cache, &plan.arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+                "install", 0,
+            )
+        }, |prep| activate_installed_package(info, prep, plan.runtime.as_ref()))
     })();
     let _ = fs::remove_dir_all(&cache);
     let _ = fs::remove_dir_all(&tmp);
     result
 }
 
-fn stop_before_removal(id: &str, state: &crate::state::PluginState) -> Result<(), String> {
+fn stop_before_removal(id: &str, state: &crate::state::PluginState, installed: bool) -> Result<(), String> {
+    if !installed {
+        // There is no active package. Stop known units without running its
+        // controller through the regular disable hook.
+        let saved = crate::manifest::load_saved_payload(id, &state.active_version)
+            .ok().flatten().or_else(|| crate::manifest::load_saved_payload(id, "").ok().flatten());
+        if let Some(extension) = saved {
+            host::stop_declared_service_units(&extension.manifest, true)?;
+            crate::runtime_image::stop(&extension)?;
+        }
+        return host::stop_extension_runtime(id);
+    }
     let helper_active = crate::sandbox::is_active(&paths::helper_unit(id));
     let legacy_active = crate::sandbox::is_active(&paths::unit_name(id));
     if state.enabled {
@@ -1070,6 +1132,9 @@ fn stop_before_removal(id: &str, state: &crate::state::PluginState) -> Result<()
 }
 
 pub fn remove_package(name: &str) -> Result<(), String> {
+    if name == privileged_runtime::PACKAGE {
+        return Err("Remove the Samba frontend with `onekvm-extension remove samba` to remove its privileged runtime".into());
+    }
     if crate::system_plugin::load_system_plugins()?.contains_key(name) {
         return Err("native plugin packages are managed by the system image".into());
     }
@@ -1078,14 +1143,7 @@ pub fn remove_package(name: &str) -> Result<(), String> {
     let id = package_name.trim_start_matches("onekvm-extension-");
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |state| {
-            sys::opkg(&["remove", &package_name])?;
-            crate::runtime_image::forget_authenticated(id)?;
-            state.enabled = false;
-            state.active_version.clear();
-            state.revision += 1;
-            write_state(id, state)
-        })
+        remove_unlocked(id, false)
     })
 }
 
@@ -1098,43 +1156,93 @@ pub fn purge(id: &str) -> Result<(), String> {
     }
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |_| {
-            let package_name = format!("onekvm-extension-{id}");
-            if package_installed(&package_name) {
-                sys::opkg(&["remove", &package_name])?;
-            }
-            crate::runtime_image::forget_authenticated(id)?;
-            for name in [
-                Path::new(paths::APPS_ROOT).join(id),
-                Path::new(paths::APP_DATA_ROOT).join(id),
-                Path::new(paths::RUNTIME_ROOT).join(id),
-            ] {
-                if let Err(err) = remove_extension_tree(&name) {
-                    if err.kind() != io::ErrorKind::NotFound {
-                        return Err(err.to_string());
-                    }
-                }
-            }
+        remove_unlocked(id, true)
+    })
+}
+
+fn remove_local_payload(id: &str) -> Result<(), String> {
+    for root in [paths::APPS_ROOT, paths::RUNTIME_ROOT] {
+        remove_extension_tree(&Path::new(root).join(id)).map_err(|err| err.to_string())?;
+    }
+    crate::state::remove_authorization(id);
+    Ok(())
+}
+
+fn remove_privileged_runtime(runtime: &privileged_runtime::Removal) -> Result<(), String> {
+    let layout = privileged_runtime::Layout::default();
+    if runtime.drift.is_some() {
+        // opkg follows parent directories when unlinking listed paths.
+        // Remove the owned tree first so symlink drift cannot redirect it.
+        privileged_runtime::remove_owned_path(&layout.payload)?;
+    }
+    let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
+    if privileged_runtime::package_present(&status) {
+        sys::opkg(&["remove", privileged_runtime::PACKAGE])?;
+    }
+    privileged_runtime::clear(&layout)
+}
+
+fn remove_unlocked(id: &str, purge: bool) -> Result<(), String> {
+    let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
+    let package = format!("onekvm-extension-{id}");
+    let installed = crate::package_policy::installed_package(&status, &package);
+    let present = crate::package_policy::package_states(&status, &package)
+        .any(|state| !matches!(state, "not-installed" | "config-files"));
+    crate::package_policy::reject_installed_scripts(
+        Path::new(crate::package_policy::INFO), &package,
+    )?;
+    let layout = privileged_runtime::Layout::default();
+    let runtime = if id == privileged_runtime::OWNER {
+        privileged_runtime::check_removal(&status, Path::new(crate::package_policy::INFO), &layout)?
+    } else {
+        None
+    };
+    let snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some(), crate::transaction::Operation::Remove)?;
+    let drift = runtime.as_ref().and_then(|runtime| runtime.drift.as_deref());
+    remove_transaction(snapshot, |snapshot| {
+        if let Some(error) = drift {
+            eprintln!("Removing Samba runtime with payload drift: {error}");
+        }
+        if runtime.is_some() {
+            privileged_runtime::quarantine_units(&layout, sys::run)?;
+        }
+        stop_before_removal(id, &snapshot.state, installed)?;
+        if runtime.is_some() {
+            privileged_runtime::stop(id)?;
+        }
+        snapshot.capture()?;
+        if present {
+            sys::opkg(&["remove", &package])?;
+        }
+        if let Some(runtime) = runtime.as_ref() {
+            remove_privileged_runtime(runtime)?;
+        }
+        crate::runtime_image::forget_authenticated(id)?;
+        remove_local_payload(id)?;
+        if purge {
+            remove_extension_tree(&Path::new(paths::APP_DATA_ROOT).join(id))
+                .map_err(|err| err.to_string())?;
             match fs::remove_file(paths::state_path(id)) {
-                Ok(()) => crate::contributions::changed(),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => crate::contributions::changed(),
-                Err(err) => Err(err.to_string()),
+                Ok(()) => (),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.to_string()),
             }
-        })
+        } else if paths::state_path(id).exists() {
+            let mut state = read_state(id)?;
+            state.enabled = false;
+            state.active_version.clear();
+            state.revision += 1;
+            write_state(id, &state)?;
+        }
+        Ok(())
     })
 }
 
 fn remove_transaction(
-    id: &str,
-    remove: impl FnOnce(&mut crate::state::PluginState) -> Result<(), String>,
+    mut snapshot: crate::transaction::Snapshot,
+    remove: impl FnOnce(&mut crate::transaction::Snapshot) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut snapshot = crate::transaction::Snapshot::begin(id)?;
-    let result = (|| {
-        stop_before_removal(id, &snapshot.state)?;
-        snapshot.capture()?;
-        remove(&mut read_state(id)?)
-    })();
-    match result {
+    match remove(&mut snapshot) {
         Ok(()) => snapshot.commit(),
         Err(error) => crate::transaction::failed(&snapshot, error),
     }
@@ -1166,10 +1274,6 @@ pub(crate) fn remove_extension_tree(path: &Path) -> io::Result<()> {
         remove_extension_tree(&entry?.path())?;
     }
     fs::remove_dir(path)
-}
-
-fn package_installed(name: &str) -> bool {
-    package_installed_version(name).1
 }
 
 fn package_installed_version(name: &str) -> (String, bool) {
@@ -1237,6 +1341,112 @@ mod tests {
     use super::{
         download_percent, parse_content_length, parse_output_percent, validate_local_upload_path,
     };
+
+    #[test]
+    fn async_install_retains_the_manager_lock_after_start_returns() {
+        use crate::sys;
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        sys::with_test_manager_lock_file(|lock| {
+            let (entered, worker) = mpsc::channel();
+            let (finish, resume) = mpsc::channel();
+            sys::try_with_inventory_lock(|| {
+                super::start_install_job("onekvm-extension-test", 0, move |_| {
+                    entered.send(sys::manager_fd()).unwrap();
+                    resume
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|err| err.to_string())
+                })
+            })
+            .unwrap();
+
+            let worker_fd = worker.recv_timeout(Duration::from_secs(5)).unwrap();
+            let concurrent_request = sys::try_with_inventory_lock(|| Ok(()));
+            finish.send(()).unwrap();
+            super::join_install_job().unwrap();
+            assert!(worker_fd >= 0, "async install worker lost the manager lock descriptor");
+            assert_eq!(concurrent_request, Err(sys::BUSY.into()));
+            sys::assert_flock_released(lock.as_raw_fd(), "async install manager lock");
+        });
+    }
+
+    #[test]
+    fn install_and_remove_commit_their_support_bookkeeping() {
+        use crate::transaction::{test_support_record, Operation, Snapshot};
+        let root = std::env::temp_dir().join(format!("onekvm-install-commit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        let base = test_support_record(&root, "existing", "");
+        std::fs::write(&status, &base).unwrap();
+        let snapshot = Snapshot::test_fixture(
+            &root, "example", Operation::Install(["existing".into(), "support".into()].into()),
+            |_, _| panic!("install should not remove packages"),
+        );
+        let prep = super::UpgradePrep { snapshot, enabled_after_install: false, state: Default::default() };
+        let retained = format!("{base}{}", test_support_record(&root, "support", ""));
+        let frontend = test_support_record(&root, "onekvm-extension-example", "Depends: support\n");
+        super::commit_installed_package(
+            prep,
+            || std::fs::write(&status, format!("{retained}{frontend}")).map_err(|err| err.to_string()),
+            |_| Ok(()),
+        ).unwrap();
+
+        let ledger = root.join("onekvm-extension-support/managed-v1");
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(json["packages"]["support"]["owner"], "example");
+        assert!(json["packages"]["existing"].is_null());
+
+        let snapshot = Snapshot::test_fixture(&root, "example", Operation::Remove, |directory, packages| {
+            assert_eq!(packages, &["support".into()].into());
+            let root = directory.parent().unwrap();
+            std::fs::write(root.join("status"), test_support_record(root, "existing", "")).unwrap();
+            Ok(())
+        });
+        super::remove_transaction(snapshot, |_| {
+            std::fs::write(&status, retained).map_err(|err| err.to_string())
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(status).unwrap(), base);
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(json["packages"], serde_json::json!({}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_and_remove_failures_roll_back_instead_of_committing() {
+        use crate::transaction::{Operation, Snapshot};
+
+        let root = std::env::temp_dir().join(format!("onekvm-install-rollback-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        let marker = root.join("rolled-back");
+        let rollback = |snapshot: &Snapshot, _restart| {
+            std::fs::write(snapshot.rollback_fixture_root().join("rolled-back"), "restored")
+                .map_err(|err| err.to_string())
+        };
+
+        std::fs::write(&status, "").unwrap();
+        let install = Snapshot::test_fixture(&root, "install", Operation::Install(Default::default()), |_, _| {
+            panic!("failed install must not collect support")
+        }).with_test_rollback(rollback);
+        let prep = super::UpgradePrep { snapshot: install, enabled_after_install: false, state: Default::default() };
+        let error = super::commit_installed_package(prep, || Ok(()), |_| Err("activation failed".into())).unwrap_err();
+        assert_eq!(error, "activation failed; previous extension restored");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "restored");
+        assert!(!root.join("transactions/install").exists());
+
+        std::fs::remove_file(&marker).unwrap();
+        let remove = Snapshot::test_fixture(&root, "remove", Operation::Remove, |_, _| {
+            panic!("failed removal must not collect support")
+        }).with_test_rollback(rollback);
+        let error = super::remove_transaction(remove, |_| Err("uninstall failed".into())).unwrap_err();
+        assert_eq!(error, "uninstall failed; previous extension restored");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "restored");
+        assert!(!root.join("transactions/remove").exists());
+        assert!(!root.join("onekvm-extension-support/managed-v1").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn new_installation_honors_enable_choice_and_legacy_defaults() {
@@ -1320,6 +1530,15 @@ mod tests {
         assert!(
             validate_local_upload_path("/var/tmp/onekvm/extension-uploads/../x.upload").is_err()
         );
+    }
+
+    #[test]
+    fn standalone_samba_runtime_is_rejected_before_network_or_opkg() {
+        let error = super::install_package(crate::privileged_runtime::PACKAGE).unwrap_err();
+        assert!(error.contains("Install the Samba frontend from the OneKVM release-signed feed"));
+        assert_eq!(super::resolve_extension_package("samba").unwrap(), "onekvm-extension-samba");
+        let error = super::remove_package(crate::privileged_runtime::PACKAGE).unwrap_err();
+        assert!(error.contains("onekvm-extension remove samba"));
     }
 
     #[test]

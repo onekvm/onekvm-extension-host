@@ -6,12 +6,14 @@ extern "C" {
         method: *const c_char,
         id: *const c_char,
         revision: u64,
+        manager_fd: c_int,
         err: *mut *mut c_char,
     ) -> c_int;
     fn onekvm_cli_host_simple_timeout(
         method: *const c_char,
         id: *const c_char,
         revision: u64,
+        manager_fd: c_int,
         timeout_usec: u64,
         err: *mut *mut c_char,
     ) -> c_int;
@@ -28,6 +30,7 @@ extern "C" {
         settings: *const c_char,
         keys: *mut *mut c_char,
         nkeys: usize,
+        manager_fd: c_int,
         err: *mut *mut c_char,
     ) -> c_int;
     fn onekvm_cli_dbus_call_s(
@@ -99,7 +102,9 @@ pub fn archive_update_data(plan_id: &str) -> Result<(), String> {
     let id = c_string(plan_id)?;
     let mut err = std::ptr::null_mut();
     let status = unsafe {
-        onekvm_cli_host_simple_timeout(method.as_ptr(), id.as_ptr(), 0, 1_800_000_000, &mut err)
+        onekvm_cli_host_simple_timeout(
+            method.as_ptr(), id.as_ptr(), 0, crate::sys::manager_fd(), 1_800_000_000, &mut err,
+        )
     };
     if status != 0 {
         return Err(fail(status, err, "extension host"));
@@ -112,7 +117,7 @@ fn host_simple(method: &str, id: &str, revision: u64) -> Result<(), String> {
     let id = c_string(id)?;
     let mut err = std::ptr::null_mut();
     let status =
-        unsafe { onekvm_cli_host_simple(method.as_ptr(), id.as_ptr(), revision, &mut err) };
+        unsafe { onekvm_cli_host_simple(method.as_ptr(), id.as_ptr(), revision, crate::sys::manager_fd(), &mut err) };
     if status != 0 {
         return Err(fail(status, err, "extension host"));
     }
@@ -163,6 +168,7 @@ pub fn apply_config(
             settings.as_ptr(),
             pointers.as_mut_ptr(),
             pointers.len(),
+            crate::sys::manager_fd(),
             &mut err,
         )
     };

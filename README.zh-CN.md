@@ -52,7 +52,13 @@ opkg 安装状态、软件源和架构配置。
 ```sh
 cargo build --release --locked
 cargo test --locked
+sh tests/test-marketplace-rpc.sh
 ```
+
+清理测试需要 OE 的原生 opkg，会自动在工作区查找 x86-64 sysroot。工作区外的构建可将
+`ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS` 设为 `tmp/sysroots-components/x86_64` 目录。
+可用 `cargo test --locked real_opkg -- --nocapture` 单独运行清理测试，也可设置
+`ONEKVM_SKIP_REAL_OPKG=1` 显式跳过。
 
 组件自有 OpenEmbedded 配方位于 `oe-recipes`。它同时安装 systemd
 和 D-Bus 策略。旧 `onekvm-plugin-manager` 包由本包替换并提供升级兼容，其命令名仍
@@ -118,6 +124,20 @@ manifest 中的 `kernel_modules` 由具备权限的 D-Bus 宿主在启用和恢�
 更改时先停止监听，再停止服务；两者都随 Core 生命周期关闭。后台把
 正在监听的扩展视为可用。此声明不与 controller 或 `settings_reload: "watch"`
 组合。完整字段例子见 [English README](README.md#socket-activation)。
+
+## 扩展包清理
+
+卸载或回滚后的支持包清理失败时，宿主会记录错误，留待下次安装或卸载重试，包括
+因软件包脚本失败而仍处于待移除状态的软件包。
+清理先移除使用方，再移除依赖包。达到 30 秒后，当前 opkg 移除会继续到结束，
+余下的包留待下次安装或卸载清理。软件包脚本运行缓慢时，扩展包操作可能需要等待。
+如果支持包脚本卡住，D-Bus 和 FFI 的状态变更请求会返回 Busy。CLI 的软件包事务会等待锁释放。
+如果通过 CLI 安装时需要先刷新软件源，而刷新时锁仍被占用，就会返回 Busy。
+脚本退出或管理员重启设备后，下一次安装或卸载会继续清理剩余支持包。
+宿主在服务请求期间重试启动时发现的未完成扩展事务。
+
+请在扩展安装、卸载或恢复开始前或结束后直接运行 opkg。直接运行 opkg 不经过扩展
+管理器锁，可能在宿主最后一次核对身份与移除包之间更改该包。
 
 ## 许可证
 

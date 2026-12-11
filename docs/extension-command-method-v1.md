@@ -53,6 +53,10 @@ already completed the request.
 
 ## Installation progress
 
+While another operation holds the manager lock, `install_package` and
+`remove_package` return Busy, including removal with `"delete_data":true`.
+Installation acquires the lock before starting a job, even with `"wait":false`.
+
 The privileged marketplace `install_progress` response includes `log` (UTF-8
 text) and `log_truncated` alongside the existing phase and percentage fields.
 The CLI forwards this read-only query without acquiring the installation lock

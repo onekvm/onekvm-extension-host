@@ -79,10 +79,26 @@ On failure, the manager stops the new runtime and restores the previous payload,
 plugin data (including failed configuration/database migrations), package
 records, active version and enabled state. Snapshot I/O is delegated to the
 root-only host when Core's CLI child lacks filesystem access capabilities.
-Recovery errors are returned with the retained snapshot location. A durable
-commit marker prevents cleanup failures from rolling back a healthy upgrade.
-Interrupted transactions are recovered before host startup or the next CLI
-operation. An incomplete pre-install snapshot only restores the original state.
+The rollback removes packages first installed by the failed transaction if no
+remaining installed package requires them. If opkg cannot complete removal,
+recovery logs the package and reason and keeps the support ledger for retry.
+Each opkg invocation updates the live package database. The host stops
+starting removals after a 30-second cleanup budget and waits for any running
+removal and its package scripts to finish.
+If a support package script hangs, state-changing D-Bus and FFI requests return
+Busy. CLI package transactions wait for the lock. If a CLI install needs to
+refresh package feeds first, the refresh step returns Busy if the lock is held.
+After the script exits or an administrator restarts the device, the next
+install or uninstall resumes pending support cleanup.
+Payload recovery errors are returned with the retained snapshot location. A
+durable commit marker prevents cleanup failures from rolling back a healthy
+upgrade.
+The host recovers interrupted transactions in the background while serving
+requests. While the manager lock is busy, it waits 30 seconds between attempts
+without using the retry budget. Other failures are retried after 1, 2, 4, 8, 16
+and 30 seconds. If all seven attempts fail, it logs the failure and stops
+automatic recovery. A later transaction or host restart can try again. An
+incomplete pre-install snapshot only restores the original state.
 The Core HTTP bridge gives package mutations a five-minute deadline so sandbox
 health checks and rollback can finish on slower devices. Older Core versions
 may return an earlier HTTP timeout; the durable journal remains recoverable.
@@ -94,10 +110,11 @@ Core runs package mutations (install, remove, purge, feed refresh, `activate`,
 upload or null>}`), starts the unit and reads `<id>.result`
 (`{"ok", "stdout", "error"}`). The job runs in the host's sandbox, is charged to
 its own cgroup and is not bound to `onekvm.service`: it finishes when Core
-restarts or the HTTP request is dropped. A host restarted with Core skips
-startup recovery while a job holds the manager lock, and `Prewarm` and
-`ReconcileAll` return `org.onekvm.ExtensionHost1.Error.Busy` instead of
-waiting on the bus thread; Core retries them.
+restarts or the HTTP request is dropped. A host restarted with Core defers
+startup recovery while a job holds the manager lock. Concurrent state-changing
+D-Bus calls return `org.onekvm.ExtensionHost1.Error.Busy`. Callers can retry
+them after the package operation finishes. Package lifecycle callbacks and
+the marketplace's installation progress query remain available.
 
 A saved enabled state can outlive its installed payload, for example when
 settings are restored after a full system installation. Disabling that missing
@@ -158,14 +175,16 @@ with package identity and vermagic checked before registration. Package scripts
 are not run. Records are published after payload validation, so retrying an
 interrupted copy does not duplicate installed records. This also handles older
 Web upload clients that leave same-kernel updates in the `prepared` phase.
-Shared plugin payloads can remain active after their owning slot-local package
-record has disappeared. In that case, migration uses the version-matched dependency
-metadata retained by the host (or another slot's matching control record) as the
-root of the dependency closure. It restores the real dependency packages and
-matching optional modules without synthesizing a plugin ownership/file record.
-Same-kernel preflight inventories these plugins too and reports missing metadata
-or unsatisfied dependency versions before installation instead of declaring an
-empty migration successful. Target-image packages still take precedence.
+Direct RAUC upgrades can seed the target slot with only its image package
+records. Shared payloads without an installed record in that slot stay inactive
+and are omitted from the installed list. This applies to both release and debug
+IPKs. A prepared update can restore package records with their original file
+lists when the payload and kernel match. If only dependency metadata survives
+in an older prepared update, its dependency closure can be restored, but the
+plugin needs to be reinstalled to regain package ownership in the active slot.
+`onekvm-extension remove <id>` can clean up inactive payloads as well. It clears
+the selected version and stops and removes extension runtime state while keeping
+settings, user data and the dedicated account as with a regular removal.
 
 Extension enable flags, settings and data are preserved without modification.
 If optional payload validation fails on this identical-kernel path, the update

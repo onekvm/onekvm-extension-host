@@ -30,9 +30,40 @@ release with a dedicated-account-capable host still installed. Activate it
 with that host before downgrading the host itself. The host migrates the
 data back to the shared account when it next prepares the rollback runtime.
 
-Dedicated app-data and runtime configuration use the private group. For
-declared Unix routes, the socket directory also grants the Core service
-access to route sockets through a POSIX ACL. Route sockets should use mode
-`0660`. The host removes its directory ACL when the last Unix route is removed.
+Dedicated app-data and runtime configuration use the private group. The
+privileged Samba frontend keeps ownership of its app-data directory and
+uses mode `0710` with the root group there. Core can traverse to gateway
+mounts even when userdata has no ACL support. Samba's runtime config and
+frontend files keep their private group. For declared Unix routes, the socket
+directory on `/run` grants the Core service access through a POSIX ACL. Route
+sockets should use mode `0660`. The host removes its directory ACL when the last
+Unix route is removed.
 A dedicated extension with Unix routes or a separately packaged
 systemd unit also depends on `onekvm-extension-dedicated-ipc`.
+
+Core runs as UID 0 and can read Samba's root-owned `0600` credential files by
+owner permissions, even with its DAC capabilities removed. The previous ACL
+layout had the same access. Samba's private directories are separate from the
+gateway tree. They deny access to the shared and dedicated extension accounts.
+
+## Run the identity tests
+
+Run the migration and DAC tests in a user namespace with subordinate UID and
+GID mappings. They use Linux `setpriv` to check the frontend, Core, and another
+extension under separate identities.
+
+```sh
+TMPDIR=/tmp unshare --user --map-auto --map-root-user \
+  cargo test --locked runtime_identity::tests
+```
+
+For the no-ACL case, add `--mount` to `unshare`, mount a mode-0755 ramfs in
+that namespace, and set `ONEKVM_TEST_NO_ACL_DIR` to its mountpoint before
+running `cargo test --locked samba_gateway_needs_only_group_traversal_on_userdata`.
+
+On a runner without subordinate IDs, use `cargo test --locked --no-run` and
+run the resulting test executable as UID 0 in a disposable Linux environment.
+Pass `runtime_identity::tests` to run the identity suite. A namespace mapping
+only UID/GID 0 can run the privileged-runtime and transaction suites. The
+identity DAC assertions need the additional IDs so the kernel can distinguish
+the frontend and peer from Core.

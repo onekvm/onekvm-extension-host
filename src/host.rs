@@ -187,10 +187,14 @@ pub fn apply(
                 if crate::runtime_identity::is_managed(&extension.manifest) {
                     prepare_runtime(&extension)?;
                 }
+                crate::privileged_runtime::start(&extension.manifest)?;
             }
             stop_helper(id)?;
             stop_legacy(id)?;
             if event == "disable" {
+                if extension.manifest.privileged_runtime.is_some() {
+                    crate::privileged_runtime::stop(id)?;
+                }
                 crate::runtime_image::stop(&extension)?;
             }
             return Ok(Value::Null);
@@ -838,6 +842,7 @@ fn marketplace_fingerprint() -> Result<String, String> {
     }
 
     let mut hash = Sha256::new();
+    fingerprint_path(&mut hash, Path::new(crate::package_policy::STATUS))?;
     fingerprint_path(&mut hash, Path::new(paths::APPS_ROOT))?;
     if let Ok(mut entries) = fs::read_dir(paths::APPS_ROOT) {
         let mut names = Vec::new();
@@ -1203,6 +1208,14 @@ fn read_candidates() -> Result<(Vec<ReconcileCandidate>, Vec<String>), String> {
         if !paths::valid_id(id) {
             continue;
         }
+        // Startup can serve other extensions if recovery of this payload
+        // failed. Leave this one stopped until its journal is recovered.
+        if crate::transaction::pending(id) {
+            continue;
+        }
+        if !crate::package_policy::extension_installed(id)? {
+            continue;
+        }
         match read_state(id) {
             Ok(state) => candidates.push(ReconcileCandidate {
                 id: id.to_owned(),
@@ -1276,20 +1289,40 @@ fn reconcile_one(host: &Host, id: &str, state: &PluginState) -> Result<(), Strin
         return cleanup_disabled_controller(id);
     }
     let extension = load_installed(id, &state.active_version)?;
+    reconcile_installed(
+        host, &extension, id, state,
+        || prepare_enabled_extension(&extension),
+        || {
+            prepare_runtime(&extension)?;
+            crate::privileged_runtime::start(&extension.manifest)
+        },
+        || cleanup_disabled_controller(id),
+    )
+}
+
+fn reconcile_installed(
+    host: &Host,
+    extension: &Installed,
+    id: &str,
+    state: &PluginState,
+    prepare: impl FnOnce() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     if extension.manifest.is_environment() {
-        return cleanup_disabled_controller(id);
+        return cleanup();
     }
     if manages_legacy_service(&extension.manifest) {
         if state.enabled {
-            start_legacy(&extension, &state)
+            start_legacy(extension, state)
         } else {
             stop_legacy(id)
         }
     } else if extension.manifest.controller.is_some() && state.enabled {
         apply_controller(
             host,
-            &extension,
-            &state,
+            extension,
+            state,
             "reconcile",
             "core_ready",
             &[],
@@ -1298,11 +1331,31 @@ fn reconcile_one(host: &Host, id: &str, state: &PluginState) -> Result<(), Strin
         )
         .map(|_| ())
     } else {
-        if state.enabled {
-            prepare_enabled_extension(&extension)?;
-        }
-        cleanup_disabled_controller(id)
+        reconcile_without_controller(
+            state.enabled,
+            extension.manifest.privileged_runtime.is_some(),
+            prepare,
+            start,
+            cleanup,
+        )
     }
+}
+
+fn reconcile_without_controller(
+    enabled: bool,
+    privileged: bool,
+    prepare: impl FnOnce() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if enabled {
+        prepare()?;
+        if privileged {
+            // Disabled cleanup also stops the privileged units.
+            return start();
+        }
+    }
+    cleanup()
 }
 
 // Controller actions can only supervise processes inside the per-extension
@@ -1816,6 +1869,13 @@ pub fn stop_declared_service_units(manifest: &Manifest, disable: bool) -> Result
 }
 
 pub fn stop_extension_runtime(id: &str) -> Result<(), String> {
+    // A disabled or interrupted frontend may have lost its manifest while
+    // systemd still knows its runtime units.
+    if id == crate::privileged_runtime::OWNER
+        && crate::privileged_runtime::Layout::default().record.exists()
+    {
+        crate::privileged_runtime::stop(id)?;
+    }
     stop_helper(id)?;
     stop_legacy_unit(id)?;
     stop_legacy_controller_units(id)?;
@@ -1829,7 +1889,7 @@ pub fn stop_extension_runtime(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_systemd_unit(unit: &str) -> Result<(), String> {
+pub(crate) fn stop_systemd_unit(unit: &str) -> Result<(), String> {
     if is_active(unit) {
         unit_action("stop", unit).map_err(|err| format!("stop {unit}: {err}"))?;
     }
@@ -2067,6 +2127,51 @@ pub fn repair_permissions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconcile_keeps_enabled_privileged_runtime_out_of_disabled_cleanup() {
+        use std::cell::RefCell;
+
+        for (enabled, privileged, expected) in [
+            (true, true, ["prepare", "start"].as_slice()),
+            (true, false, ["prepare", "cleanup"].as_slice()),
+            (false, true, ["cleanup"].as_slice()),
+        ] {
+            let actions = RefCell::new(Vec::new());
+            let record = |action| {
+                actions.borrow_mut().push(action);
+                Ok(())
+            };
+            reconcile_without_controller(
+                enabled, privileged, || record("prepare"), || record("start"), || record("cleanup"),
+            ).unwrap();
+            assert_eq!(*actions.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn reconcile_installed_samba_starts_without_disabled_cleanup() {
+        use std::cell::RefCell;
+        let extension = crate::manifest::Installed {
+            manifest: Manifest {
+                id: "samba".into(),
+                privileged_runtime: Some(crate::privileged_runtime::PACKAGE.into()),
+                ..Manifest::default()
+            },
+            root: Default::default(),
+        };
+        let state = PluginState { enabled: true, ..Default::default() };
+        let actions = RefCell::new(Vec::new());
+        let record = |action| {
+            actions.borrow_mut().push(action);
+            Ok(())
+        };
+        reconcile_installed(
+            &Host::new(), &extension, "samba", &state,
+            || record("prepare"), || record("start"), || record("cleanup"),
+        ).unwrap();
+        assert_eq!(*actions.borrow(), ["prepare", "start"]);
+    }
 
     #[test]
     fn marketplace_updates_require_a_newer_installable_package() {

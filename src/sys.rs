@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
@@ -54,8 +54,109 @@ pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, Strin
     with_write_lock(0, fn_)
 }
 
-/// The error [`try_with_lock`] returns while another process holds the lock.
+/// The error message returned while another open file description holds the lock.
 pub const BUSY: &str = "extension manager busy";
+
+#[derive(Debug)]
+pub(crate) enum ManagerLockError {
+    Busy,
+    Failed(String),
+}
+
+impl From<ManagerLockError> for String {
+    fn from(error: ManagerLockError) -> Self {
+        match error {
+            ManagerLockError::Busy => BUSY.into(),
+            ManagerLockError::Failed(message) => message,
+        }
+    }
+}
+
+thread_local! {
+    static MANAGER_FD: std::cell::Cell<RawFd> = const { std::cell::Cell::new(-1) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MANAGER_LOCK_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_manager_lock_path<T>(f: impl FnOnce(&Path) -> T) -> T {
+    #[cfg(test)]
+    if let Some(path) = TEST_MANAGER_LOCK_PATH.with(|path| path.borrow().clone()) {
+        return f(&path);
+    }
+    f(Path::new(paths::LOCK_PATH))
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_manager_flock(f: impl FnOnce(&File)) {
+    with_test_manager_lock_file(|lock| {
+        try_flock(lock.as_raw_fd(), libc::LOCK_NB).unwrap();
+        f(lock);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_manager_lock_file(f: impl FnOnce(&File)) {
+    let lock = tempfile_in(&std::env::temp_dir()).unwrap();
+    TEST_MANAGER_LOCK_PATH.with(|path| {
+        path.replace(Some(lock.path.clone()));
+        f(&lock.file);
+        path.replace(None);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn assert_flock_released(fd: RawFd, name: &str) {
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    // A concurrent fork can keep the old CLOEXEC descriptor open until exec.
+    loop {
+        match try_flock(fd, libc::LOCK_NB) {
+            Ok(()) => return,
+            Err(ManagerLockError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(ManagerLockError::Busy) => panic!("{name} was still held after {TIMEOUT:?}"),
+            Err(error) => panic!("could not reacquire {name}: {error:?}"),
+        }
+    }
+}
+
+pub fn manager_fd() -> RawFd {
+    MANAGER_FD.get()
+}
+
+fn with_manager_fd<T>(fd: RawFd, f: impl FnOnce() -> T) -> T {
+    struct RestoreFd(RawFd);
+    impl Drop for RestoreFd {
+        fn drop(&mut self) {
+            MANAGER_FD.set(self.0);
+        }
+    }
+    let _restore = RestoreFd(MANAGER_FD.replace(fd));
+    f()
+}
+
+/// Capture the current manager flock for a job that runs on another thread.
+pub(crate) fn inherit_manager_lock<T>(
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<impl FnOnce() -> Result<T, String>, String> {
+    let fd = manager_fd();
+    let lock = if fd >= 0 {
+        // The manager fd remains open for the duration of with_manager_fd.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        Some(fd.try_clone_to_owned().map_err(|err| format!("duplicate manager lock: {err}"))?)
+    } else {
+        None
+    };
+    Ok(move || match lock {
+        Some(lock) => with_manager_fd(lock.as_raw_fd(), f),
+        None => f(),
+    })
+}
 
 /// Run a manager operation only when the global manager lock is immediately
 /// available. Feed refreshes use this path so a slow network operation cannot
@@ -65,26 +166,32 @@ pub fn try_with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, S
 }
 
 fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let manager = manager_lock(options)?;
+    let manager = new_manager_lock(options)?;
     let write = crate::storage::begin_write()?;
     run_with_write_lock(manager, write, f)
 }
 
 /// Defer persistent startup maintenance when the administrator selected read-only.
-pub fn try_with_startup_write_lock(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    let manager = manager_lock(libc::LOCK_NB)?;
-    let Some(write) = crate::storage::begin_write_unless_read_only()? else {
+pub(crate) fn try_with_startup_write_lock(
+    f: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ManagerLockError> {
+    let manager = new_manager_lock(libc::LOCK_NB)?;
+    let Some(write) = crate::storage::begin_write_unless_read_only().map_err(ManagerLockError::Failed)?
+    else {
         return Ok(());
     };
-    run_with_write_lock(manager, write, f)
+    run_with_write_lock(manager, write, f).map_err(ManagerLockError::Failed)
 }
 
 fn run_with_write_lock<T>(
-    manager: File,
+    manager: Option<File>,
     mut write: crate::storage::WriteLease,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let result = f();
+    let result = match &manager {
+        Some(file) => with_manager_fd(file.as_raw_fd(), f),
+        None => f(),
+    };
     drop(manager);
     match (result, write.finish()) {
         (result, Ok(())) => result,
@@ -94,38 +201,86 @@ fn run_with_write_lock<T>(
 }
 
 pub fn with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _manager = manager_lock(0)?;
-    f()
+    with_inventory_lock_options(0, f)
 }
 
 pub fn try_with_inventory_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _manager = manager_lock(libc::LOCK_NB)?;
-    f()
+    with_inventory_lock_options(libc::LOCK_NB, f)
 }
 
-fn manager_lock(options: i32) -> Result<File, String> {
-    if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn with_inventory_lock_options<T>(
+    options: i32, f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match new_manager_lock(options)? {
+        Some(file) => with_manager_fd(file.as_raw_fd(), f),
+        None => f(),
+    }
+}
+
+fn new_manager_lock(options: i32) -> Result<Option<File>, ManagerLockError> {
+    if manager_fd() >= 0 {
+        return Ok(None);
+    }
+    with_manager_lock_path(|path| manager_lock(path, options)).map(Some)
+}
+
+/// A synchronous manager callback receives a duplicate of the lock holder's
+/// open file description over D-Bus. A separately opened descriptor for the
+/// same inode still contends with that flock.
+pub fn with_host_lock<T>(fd: RawFd, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if fd < 0 {
+        return try_with_inventory_lock(f);
+    }
+    with_manager_lock_path(|path| check_manager_fd(path, fd))?;
+    with_manager_fd(fd, f)
+}
+
+fn check_manager_fd(path: &Path, fd: RawFd) -> Result<(), ManagerLockError> {
+    use ManagerLockError::Failed;
+
+    let lock = fs::metadata(path).map_err(|err| Failed(format!("inspect manager lock: {err}")))?;
+    let mut caller = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, caller.as_mut_ptr()) } != 0 {
+        return Err(Failed(format!(
+            "inspect manager lock descriptor: {}",
+            io::Error::last_os_error(),
+        )));
+    }
+    let caller = unsafe { caller.assume_init() };
+    if caller.st_dev as u64 != lock.dev() || caller.st_ino as u64 != lock.ino() {
+        return Err(Failed("invalid manager lock descriptor".into()));
+    }
+    try_flock(fd, libc::LOCK_NB)
+}
+
+fn manager_lock(path: &Path, options: i32) -> Result<File, ManagerLockError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| ManagerLockError::Failed(e.to_string()))?;
     }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
-        .open(paths::LOCK_PATH)
-        .map_err(|e| e.to_string())?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | options) };
+        .open(path)
+        .map_err(|e| ManagerLockError::Failed(e.to_string()))?;
+    try_flock(file.as_raw_fd(), options)?;
+    Ok(file)
+}
+
+fn try_flock(fd: RawFd, options: i32) -> Result<(), ManagerLockError> {
+    let result = unsafe { libc::flock(fd, libc::LOCK_EX | options) };
     if result != 0 {
         let error = io::Error::last_os_error();
         if error
             .raw_os_error()
             .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
         {
-            return Err(BUSY.into());
+            return Err(ManagerLockError::Busy);
         }
-        return Err(format!("lock extension manager: {error}"));
+        return Err(ManagerLockError::Failed(format!("lock extension manager: {error}")));
     }
-    Ok(file)
+    Ok(())
 }
 
 pub fn runtime_ids() -> Result<(u32, u32), String> {
@@ -238,6 +393,23 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
             status.code().unwrap_or(-1)
         ))
     }
+}
+
+/// Wait for a package mutation to finish, including its database write.
+pub fn run_to_completion(command: &str, args: &[String]) -> Result<(), String> {
+    let result = child_command(command)?
+        .args(args)
+        .output()
+        .map_err(|error| format!("{command}: {error}"))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    Err(format!("opkg {}: {}", result.status, error_lines(&output)))
 }
 
 // Drain both output streams through the same socket to preserve their order.
@@ -515,6 +687,51 @@ pub fn opkg_in(dir: &Path, args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{error_lines, run_captured, run_with_timeout};
+
+    #[test]
+    fn manager_callback_accepts_the_shared_flock_and_rejects_others() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("onekvm-manager-fd-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("manager.lock");
+        let locked = File::create(&path).unwrap();
+        let duplicate = locked.try_clone().unwrap();
+        let other = File::open(&path).unwrap();
+        let unrelated = File::create(root.join("unrelated")).unwrap();
+        try_flock(locked.as_raw_fd(), libc::LOCK_NB).unwrap();
+        assert!(matches!(
+            check_manager_fd(&path, other.as_raw_fd()),
+            Err(ManagerLockError::Busy)
+        ));
+        assert!(check_manager_fd(&path, unrelated.as_raw_fd()).is_err());
+        assert!(check_manager_fd(&path, duplicate.as_raw_fd()).is_ok());
+        with_manager_fd(duplicate.as_raw_fd(), || {
+            assert_eq!(manager_fd(), duplicate.as_raw_fd());
+            assert!(new_manager_lock(libc::LOCK_NB).unwrap().is_none());
+        });
+        assert_eq!(manager_fd(), -1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inherited_manager_lock_outlives_the_caller_and_is_available_to_the_worker() {
+        use super::*;
+
+        let fixture = tempfile_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path();
+        let lock = manager_lock(path, libc::LOCK_NB).unwrap();
+        let run = with_manager_fd(lock.as_raw_fd(), || {
+            inherit_manager_lock(|| {
+                check_manager_fd(path, manager_fd())?;
+                assert!(new_manager_lock(libc::LOCK_NB)?.is_none());
+                Ok(())
+            })
+        }).unwrap();
+        drop(lock);
+        assert!(matches!(manager_lock(path, libc::LOCK_NB), Err(ManagerLockError::Busy)));
+        std::thread::scope(|scope| scope.spawn(run).join().unwrap().unwrap());
+        assert_flock_released(fixture.file.as_raw_fd(), "inherited manager lock");
+    }
 
     #[test]
     fn captured_commands_keep_output_and_stop_at_the_deadline() {

@@ -148,6 +148,7 @@ pub fn inspect_ipks(
         accepted,
         Some(&bundled_names),
     )?;
+    crate::privileged_runtime::require_release_feed(&root.manifest)?;
     if root.manifest.runtime_image.is_some() && manifest.version != 2 {
         return Err("runtime images require a publisher-signed IPKS".into());
     }
@@ -162,7 +163,10 @@ pub fn inspect_ipks(
         if name == &manifest.root {
             continue;
         }
-        validate_package_dependencies(&value.info.dependencies, Some(&bundled_names))
+        if name == crate::privileged_runtime::PACKAGE {
+            return Err(crate::privileged_runtime::RELEASE_FEED_REQUIRED.into());
+        }
+        validate_package_dependencies(name, &value.info.dependencies, Some(&bundled_names))
             .map_err(|err| format!("bundled dependency {name}: {err}"))?;
         let members = read_ar(value.path.to_str().ok_or("invalid bundled package path")?)?;
         let data = members
@@ -226,13 +230,7 @@ fn inspect_bundled(path: &Path, accepted: &BTreeSet<String>) -> Result<BundledIp
     let control = members
         .get("control.tar.gz")
         .ok_or("IPK has no control.tar.gz")?;
-    let fields = inspect_control(control).or_else(|error| {
-        let fields = inspect_kernel_control(control)?;
-        if !is_kernel_support_package(&fields["Package"]) {
-            return Err(error);
-        }
-        Ok(fields)
-    })?;
+    let fields = inspect_bundled_control(control)?;
     if !members.contains_key("data.tar.gz") {
         return Err("IPK has no gzip payload".into());
     }
@@ -255,6 +253,15 @@ fn inspect_bundled(path: &Path, accepted: &BTreeSet<String>) -> Result<BundledIp
             payload_bytes: 0,
             preview_icon_data_url: String::new(),
         },
+    })
+}
+
+fn inspect_bundled_control(control: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    inspect_control(control).or_else(|error| {
+        inspect_kernel_control(control)
+            .ok()
+            .filter(|fields| is_kernel_support_package(&fields["Package"]))
+            .ok_or(error)
     })
 }
 
@@ -758,7 +765,7 @@ fn is_kernel_support_package(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::inspect_dependency_data;
+    use super::{inspect_bundled_control, inspect_dependency_data};
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use tar::{Builder, Header};
@@ -783,5 +790,17 @@ mod tests {
     fn rejects_escaping_dependency_payload() {
         let data = gzip_tar(&[("etc/passwd", b"root")]);
         assert!(inspect_dependency_data(&data, "data/onekvm/apps/edid/1").is_err());
+    }
+
+    #[test]
+    fn rejects_the_old_samba_runtime_script_as_an_extension_maintenance_script() {
+        let data = gzip_tar(&[
+            ("control", b"Package: onekvm-samba-runtime\nVersion: 1\nArchitecture: all\n"),
+            ("postinst", b"#!/bin/sh\nsystemd-tmpfiles --create\n"),
+        ]);
+        assert_eq!(
+            inspect_bundled_control(&data).unwrap_err(),
+            "package maintenance script postinst is forbidden"
+        );
     }
 }

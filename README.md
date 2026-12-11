@@ -73,7 +73,15 @@ the probe and are skipped. No stable-to-preview fallback is performed.
 ```sh
 cargo build --release --locked
 cargo test --locked
+sh tests/test-marketplace-rpc.sh
 ```
+
+The package cleanup tests require OE's native opkg and discover its x86-64
+sysroot in the workspace. For a build outside the workspace, set
+`ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS` to the
+`tmp/sysroots-components/x86_64` directory. Run the cleanup tests alone with
+`cargo test --locked real_opkg -- --nocapture`, or explicitly skip them with
+`ONEKVM_SKIP_REAL_OPKG=1`.
 
 The component-owned OpenEmbedded recipe lives in `oe-recipes`.
 It also installs the systemd and D-Bus policy files. The old
@@ -98,9 +106,13 @@ includes declared `permissions` and `kernel_modules`. `package_dependencies`
 contains the owning installed package's direct `Depends` entries, preserving
 version constraints; it is `null` when package metadata is unavailable or belongs
 to a different active plugin version, and an empty array when no dependencies
-are declared. Plugin payloads persist across A/B OS slot switches. If the current
-slot has no matching package record, dependencies are read from another slot's
-record only when its extension version matches the active plugin. Validated
+are declared. Plugin payloads persist across A/B OS slot switches. A plugin needs
+an installed package record in the current slot to appear in the installed list
+or start. Use `onekvm-extension remove <id>` to clean up a leftover payload
+after a direct RAUC upgrade, or reinstall the package for the new slot. Removal
+keeps settings, user data and the dedicated account. If the current slot has no
+matching version metadata, dependencies are read from another slot's record only
+when its extension version matches the active plugin. Validated
 records are retained per package and extension version under
 `/data/pkg-state/extensions`, so subsequent OS updates preserve the dependency
 information. The current slot takes precedence, including records with no
@@ -221,6 +233,41 @@ updates use the target image's separate offline installation path. The system up
 precheck reads the target root from SquashFS or EROFS images (`unsquashfs` or
 `dump.erofs`); the RAUC bundle around it is always SquashFS.
 
+Download prechecks use a disposable copy of the installed package inventory
+with the same feeds. Finish configuring system packages and repair any pending
+opkg records before installing extensions.
+
+Rollback removes newly installed support packages that no installed package
+still requires. A support package already installed before the transaction
+keeps any upgrade opkg applied during the failed installation.
+
+Uninstall removes extension-installed support packages once their last
+installed consumer is gone. The host keeps tracking a shared package until
+then. Each cleanup checks the active package database and the installed
+package's version, architecture, install time, automatic-install marker
+and opkg file list identity.
+Upgraded, reinstalled and manually adopted packages are retained. Older
+name-only records and packages left by an interruption before opkg's result
+was recorded are also retained.
+
+If support cleanup fails after uninstall or rollback, the host logs it and
+keeps the remaining work for a later install or uninstall, including packages
+marked for removal by a failed package script. Cleanup removes consumers before
+their dependencies. After 30 seconds it lets the current opkg removal finish
+and defers further removals to the next install or uninstall. An extension
+package operation may have to wait for a slow package script to finish.
+If a support package script hangs, state-changing D-Bus and FFI requests return
+Busy. CLI package transactions wait for the lock. If a CLI install needs to
+refresh package feeds first, the refresh step returns Busy if the lock is held.
+After the script exits or an administrator restarts the device, the next
+install or uninstall resumes pending support cleanup.
+Startup recovery retries interrupted extension transactions while the host
+serves requests.
+
+Run direct opkg commands before or after extension install, uninstall, or
+recovery. Direct opkg commands bypass the extension manager lock and can
+change packages between the host's last identity check and the removal.
+
 ## Native browser views
 
 Settings pages and toolbox items accept `renderer: "web-component"` for native
@@ -255,3 +302,42 @@ Missing policy preserves existing behavior; unreadable, malformed, oversized,
 unknown-version or unknown-feature policy refuses network operations. This does
 not disable network access inside already installed extensions. The image-level
 Internet firewall controls their public traffic separately.
+
+## Package transactions
+
+The signed image records its opkg baseline. Plugin operations cannot replace
+those system packages. The host resolves dependencies in an isolated opkg
+database and checks the downloaded packages before installing offline. Repair
+any pending records or unpacked packages before installing another extension.
+
+## Privileged extension runtimes
+
+Samba declares `privileged_runtime: "onekvm-samba-runtime"` in its dedicated-account
+frontend and depends on that package in IPK metadata. Install Samba from a feed
+whose index is signed by the OneKVM release public key provisioned at
+`/etc/opkg/gpg/release-feed-public.asc`. Local IPK and IPKS uploads, development
+keys and custom marketplace keys cannot authorize privileged runtimes.
+
+The host checks the release signature and package digests before accepting the
+transaction. It pins the release primary fingerprint independently of the build
+and marketplace keys. Release signing authorizes the contents of the systemd,
+sysusers and tmpfiles declarations. The host checks that the runtime contains
+only the allowed root-owned files at their fixed paths and modes, with no
+maintenance scripts, special mode bits or links. It matches sysusers and
+tmpfiles against the exact permitted group and directory declarations. For
+systemd it checks the two filenames and file digests. The release review covers
+unit directives such as ExecStart, User and CapabilityBoundingSet. The host
+applies the fixed group declaration with Shadow's `groupadd` and the fixed
+directory declarations with `systemd-tmpfiles`. An administrator's systemd mask
+remains in force during install and removal.
+
+Disabling Samba stops both units and releases gateway mounts. Removing it also
+deletes its manager payload, generated units and private Samba databases and
+credentials. Unix identities keep their IDs. Files in shared folders and
+independently installed system support packages are preserved. The host reports
+payload drift during removal and replaces its unit definitions with inert
+ones before stopping them.
+
+For a legacy scripted Samba runtime, run
+`opkg remove onekvm-extension-samba onekvm-samba-runtime` as root, then install
+Samba again. This manual removal runs the old package's removal scripts once.
