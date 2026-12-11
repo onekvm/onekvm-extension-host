@@ -214,3 +214,72 @@ pub unsafe extern "C" fn onekvm_host_core_lost(host: *mut c_void) {
         host::core_lost(host);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{self, ManagerLockError};
+    use std::os::fd::AsRawFd;
+    use std::ptr;
+
+    fn expect_status(
+        method: &str,
+        expected: c_int,
+        expected_error: &str,
+        call: impl FnOnce(*mut *mut c_char) -> c_int,
+    ) {
+        let mut error = ptr::null_mut();
+        let status = call(&mut error);
+        let error = (!error.is_null()).then(|| unsafe { CString::from_raw(error) });
+        let error = error.as_ref().map(|message| message.to_str().unwrap());
+        assert_eq!((status, error), (expected, Some(expected_error)), "{method}");
+    }
+
+    #[test]
+    fn host_ffi_refuses_state_changes_while_the_manager_lock_is_held() {
+        sys::with_test_manager_flock(|lock| {
+            let callback_fd = lock.try_clone().unwrap();
+            let mut host = Host::new();
+            let host = (&mut host as *mut Host).cast();
+            let id = c"Invalid!".as_ptr();
+            let config = |fd, error| unsafe {
+                onekvm_host_apply_config(host, id, 0, c"{}".as_ptr(), ptr::null_mut(), 0, fd, error)
+            };
+            let invoke = |id: &CStr, method: &CStr, error| unsafe {
+                let mut response = ptr::null_mut();
+                let status = onekvm_host_invoke(
+                    host, id.as_ptr(), method.as_ptr(), c"{".as_ptr(), &mut response, error,
+                );
+                assert!(response.is_null());
+                status
+            };
+
+            assert!(matches!(
+                sys::try_with_startup_write_lock(|| panic!("recovery ran while locked")),
+                Err(ManagerLockError::Busy)
+            ));
+            expect_status("ApplyConfig", 1, sys::BUSY, |error| config(-1, error));
+            expect_status("Invoke", 1, sys::BUSY, |error| {
+                invoke(c"other-plugin", c"do_write", error)
+            });
+            expect_status("Invoke set_source", 1, sys::BUSY, |error| {
+                invoke(c"plugin-marketplace", c"set_source", error)
+            });
+            // A failing host lookup keeps these calls off the system state even if their guards break.
+            expect_status("Prewarm", 1, sys::BUSY, |error| unsafe {
+                onekvm_host_prewarm(ptr::null_mut(), error)
+            });
+            expect_status("ReconcileAll", 1, sys::BUSY, |error| unsafe {
+                onekvm_host_reconcile_all(ptr::null_mut(), c"generation".as_ptr(), error)
+            });
+
+            // The callbacks reach host validation through the lock holder's open file description.
+            let validation_error = "invalid extension id \"Invalid!\"";
+            let fd = callback_fd.as_raw_fd();
+            expect_status("ManagerApplyConfig", -1, validation_error, |error| config(fd, error));
+            expect_status("ManagerLifecycle", -1, validation_error, |error| unsafe {
+                onekvm_host_simple(host, c"DisablePlugin".as_ptr(), id, 0, fd, error)
+            });
+        });
+    }
+}

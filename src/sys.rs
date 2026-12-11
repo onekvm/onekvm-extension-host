@@ -54,11 +54,51 @@ pub fn with_lock<T, F: FnOnce() -> Result<T, String>>(fn_: F) -> Result<T, Strin
     with_write_lock(0, fn_)
 }
 
-/// The error [`try_with_lock`] returns while another process holds the lock.
+/// The error message returned while another open file description holds the lock.
 pub const BUSY: &str = "extension manager busy";
+
+#[derive(Debug)]
+pub(crate) enum ManagerLockError {
+    Busy,
+    Failed(String),
+}
+
+impl From<ManagerLockError> for String {
+    fn from(error: ManagerLockError) -> Self {
+        match error {
+            ManagerLockError::Busy => BUSY.into(),
+            ManagerLockError::Failed(message) => message,
+        }
+    }
+}
 
 thread_local! {
     static MANAGER_FD: std::cell::Cell<RawFd> = const { std::cell::Cell::new(-1) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MANAGER_LOCK_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_manager_lock_path<T>(f: impl FnOnce(&Path) -> T) -> T {
+    #[cfg(test)]
+    if let Some(path) = TEST_MANAGER_LOCK_PATH.with(|path| path.borrow().clone()) {
+        return f(&path);
+    }
+    f(Path::new(paths::LOCK_PATH))
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_manager_flock(f: impl FnOnce(&File)) {
+    let lock = tempfile_in(&std::env::temp_dir()).unwrap();
+    try_flock(lock.file.as_raw_fd(), libc::LOCK_NB).unwrap();
+    TEST_MANAGER_LOCK_PATH.with(|path| {
+        path.replace(Some(lock.path.clone()));
+        f(&lock.file);
+        path.replace(None);
+    });
 }
 
 pub fn manager_fd() -> RawFd {
@@ -90,12 +130,15 @@ fn with_write_lock<T>(options: i32, f: impl FnOnce() -> Result<T, String>) -> Re
 }
 
 /// Defer persistent startup maintenance when the administrator selected read-only.
-pub fn try_with_startup_write_lock(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn try_with_startup_write_lock(
+    f: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ManagerLockError> {
     let manager = new_manager_lock(libc::LOCK_NB)?;
-    let Some(write) = crate::storage::begin_write_unless_read_only()? else {
+    let Some(write) = crate::storage::begin_write_unless_read_only().map_err(ManagerLockError::Failed)?
+    else {
         return Ok(());
     };
-    run_with_write_lock(manager, write, f)
+    run_with_write_lock(manager, write, f).map_err(ManagerLockError::Failed)
 }
 
 fn run_with_write_lock<T>(
@@ -132,11 +175,11 @@ fn with_inventory_lock_options<T>(
     }
 }
 
-fn new_manager_lock(options: i32) -> Result<Option<File>, String> {
+fn new_manager_lock(options: i32) -> Result<Option<File>, ManagerLockError> {
     if manager_fd() >= 0 {
         return Ok(None);
     }
-    manager_lock(options).map(Some)
+    with_manager_lock_path(|path| manager_lock(path, options)).map(Some)
 }
 
 /// A synchronous manager callback receives a duplicate of the lock holder's
@@ -146,39 +189,44 @@ pub fn with_host_lock<T>(fd: RawFd, f: impl FnOnce() -> Result<T, String>) -> Re
     if fd < 0 {
         return try_with_inventory_lock(f);
     }
-    check_manager_fd(Path::new(paths::LOCK_PATH), fd)?;
+    with_manager_lock_path(|path| check_manager_fd(path, fd))?;
     with_manager_fd(fd, f)
 }
 
-fn check_manager_fd(path: &Path, fd: RawFd) -> Result<(), String> {
-    let lock = fs::metadata(path).map_err(|err| format!("inspect manager lock: {err}"))?;
+fn check_manager_fd(path: &Path, fd: RawFd) -> Result<(), ManagerLockError> {
+    use ManagerLockError::Failed;
+
+    let lock = fs::metadata(path).map_err(|err| Failed(format!("inspect manager lock: {err}")))?;
     let mut caller = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, caller.as_mut_ptr()) } != 0 {
-        return Err(format!("inspect manager lock descriptor: {}", io::Error::last_os_error()));
+        return Err(Failed(format!(
+            "inspect manager lock descriptor: {}",
+            io::Error::last_os_error(),
+        )));
     }
     let caller = unsafe { caller.assume_init() };
     if caller.st_dev as u64 != lock.dev() || caller.st_ino as u64 != lock.ino() {
-        return Err("invalid manager lock descriptor".into());
+        return Err(Failed("invalid manager lock descriptor".into()));
     }
     try_flock(fd, libc::LOCK_NB)
 }
 
-fn manager_lock(options: i32) -> Result<File, String> {
-    if let Some(parent) = Path::new(paths::LOCK_PATH).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn manager_lock(path: &Path, options: i32) -> Result<File, ManagerLockError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| ManagerLockError::Failed(e.to_string()))?;
     }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
-        .open(paths::LOCK_PATH)
-        .map_err(|e| e.to_string())?;
+        .open(path)
+        .map_err(|e| ManagerLockError::Failed(e.to_string()))?;
     try_flock(file.as_raw_fd(), options)?;
     Ok(file)
 }
 
-fn try_flock(fd: RawFd, options: i32) -> Result<(), String> {
+fn try_flock(fd: RawFd, options: i32) -> Result<(), ManagerLockError> {
     let result = unsafe { libc::flock(fd, libc::LOCK_EX | options) };
     if result != 0 {
         let error = io::Error::last_os_error();
@@ -186,9 +234,9 @@ fn try_flock(fd: RawFd, options: i32) -> Result<(), String> {
             .raw_os_error()
             .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
         {
-            return Err(BUSY.into());
+            return Err(ManagerLockError::Busy);
         }
-        return Err(format!("lock extension manager: {error}"));
+        return Err(ManagerLockError::Failed(format!("lock extension manager: {error}")));
     }
     Ok(())
 }
@@ -609,7 +657,10 @@ mod tests {
         let other = File::open(&path).unwrap();
         let unrelated = File::create(root.join("unrelated")).unwrap();
         try_flock(locked.as_raw_fd(), libc::LOCK_NB).unwrap();
-        assert_eq!(check_manager_fd(&path, other.as_raw_fd()).unwrap_err(), BUSY);
+        assert!(matches!(
+            check_manager_fd(&path, other.as_raw_fd()),
+            Err(ManagerLockError::Busy)
+        ));
         assert!(check_manager_fd(&path, unrelated.as_raw_fd()).is_err());
         assert!(check_manager_fd(&path, duplicate.as_raw_fd()).is_ok());
         with_manager_fd(duplicate.as_raw_fd(), || {

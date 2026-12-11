@@ -40,6 +40,8 @@ mod system_plugin;
 mod transaction;
 mod update;
 
+use sys::ManagerLockError;
+
 fn main() {
     let mut arguments = std::env::args();
     let argv0 = arguments
@@ -91,7 +93,7 @@ fn repair_host_permissions() -> Result<(), Box<dyn std::error::Error>> {
 fn run_host(
     layout: transaction::Layout,
     repair: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    with_lock: impl Fn(&dyn Fn() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+    with_lock: impl Fn(&dyn Fn() -> Result<(), String>) -> Result<(), ManagerLockError> + Send + 'static,
     serve: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     repair()?;
@@ -105,21 +107,37 @@ fn run_host(
 }
 
 fn retry_startup_recovery(
-    attempt: impl Fn() -> Result<(), String>,
+    attempt: impl Fn() -> Result<(), ManagerLockError>,
     wait: impl Fn(std::time::Duration),
 ) {
     use std::time::Duration;
-    for seconds in [1, 2, 4, 8, 16, 30] {
-        match attempt() {
-            Ok(()) => return,
-            Err(err) => {
-                eprintln!("extension host: recovery pending, retry in {seconds} s: {err}");
-                wait(Duration::from_secs(seconds));
+    const MAX_DELAY: u64 = 30;
+    let mut retry_delays = [1, 2, 4, 8, 16, MAX_DELAY].into_iter();
+    let mut waiting_for_lock = false;
+    loop {
+        let result = attempt();
+        if matches!(result, Err(ManagerLockError::Busy)) {
+            if !waiting_for_lock {
+                eprintln!("extension host: startup recovery waiting for the extension manager lock");
+                waiting_for_lock = true;
             }
+            wait(Duration::from_secs(MAX_DELAY));
+            continue;
         }
-    }
-    if let Err(err) = attempt() {
-        eprintln!("extension host: automatic recovery stopped after 7 attempts: {err}; will try again on a later extension transaction or host restart");
+        if waiting_for_lock {
+            eprintln!("extension host: startup recovery finished waiting for the extension manager lock");
+            waiting_for_lock = false;
+        }
+
+        let Err(ManagerLockError::Failed(err)) = result else {
+            return;
+        };
+        let Some(seconds) = retry_delays.next() else {
+            eprintln!("extension host: automatic recovery stopped after 7 attempts: {err}; will try again on a later extension transaction or host restart");
+            return;
+        };
+        eprintln!("extension host: recovery pending, retry in {seconds} s: {err}");
+        wait(Duration::from_secs(seconds));
     }
 }
 
@@ -137,7 +155,7 @@ fn serve_host() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::paths;
+    use super::{paths, ManagerLockError};
 
     #[test]
     fn host_serves_during_failed_startup_attempt_and_retries_without_cleaning_support() {
@@ -161,7 +179,7 @@ mod tests {
             if attempted.send(result.clone()).is_err() {
                 return Ok(());
             }
-            result
+            result.map_err(ManagerLockError::Failed)
         }, || {
             assert!(attempts.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
             snapshot.leave_committed_fixture();
@@ -180,7 +198,11 @@ mod tests {
         let delays = RefCell::new(Vec::new());
         super::retry_startup_recovery(|| {
             attempts.set(attempts.get() + 1);
-            if attempts.get() == 3 { Ok(()) } else { Err("still pending".into()) }
+            if attempts.get() == 3 {
+                Ok(())
+            } else {
+                Err(ManagerLockError::Failed("still pending".into()))
+            }
         }, |duration| delays.borrow_mut().push(duration.as_secs()));
         assert_eq!(attempts.get(), 3);
         assert_eq!(*delays.borrow(), [1, 2]);
@@ -194,10 +216,31 @@ mod tests {
         super::retry_startup_recovery(|| {
             attempts.set(attempts.get() + 1);
             assert!(attempts.get() <= 7, "startup recovery did not stop");
-            Err("permanent error".into())
+            Err(ManagerLockError::Failed("permanent error".into()))
         }, |duration| delays.borrow_mut().push(duration.as_secs()));
         assert_eq!(attempts.get(), 7);
         assert_eq!(*delays.borrow(), [1, 2, 4, 8, 16, 30]);
+    }
+
+    #[test]
+    fn startup_recovery_waits_for_busy_lock_without_spending_retry_budget() {
+        use std::cell::RefCell;
+
+        let attempts = RefCell::new(1..=17);
+        let delays = RefCell::new(Vec::new());
+        super::retry_startup_recovery(
+            || match attempts.borrow_mut().next().expect("recovery did not stop") {
+                3..=10 | 15..=16 => Err(ManagerLockError::Busy),
+                17 => Ok(()),
+                _ => Err(ManagerLockError::Failed("recovery failed".into())),
+            },
+            |duration| delays.borrow_mut().push(duration.as_secs()),
+        );
+        assert!(attempts.into_inner().next().is_none(), "recovery stopped while busy");
+        assert_eq!(
+            *delays.borrow(),
+            [1, 2, 30, 30, 30, 30, 30, 30, 30, 30, 4, 8, 16, 30, 30, 30],
+        );
     }
 
     #[test]

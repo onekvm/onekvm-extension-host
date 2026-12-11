@@ -85,14 +85,18 @@ recovery logs the package and reason and keeps the support ledger for retry.
 Each opkg invocation updates the live package database. The host stops
 starting removals after a 30-second cleanup budget and waits for any running
 removal and its package scripts to finish.
+If a support package script hangs, state-changing requests return Busy until
+the script exits or an administrator restarts the device, after which the next
+install or uninstall resumes pending support cleanup.
 Payload recovery errors are returned with the retained snapshot location. A
 durable commit marker prevents cleanup failures from rolling back a healthy
 upgrade.
 The host recovers interrupted transactions in the background while serving
-requests. On failure it retries after 1, 2, 4, 8, 16 and 30 seconds. If the
-sixth retry fails, it logs the failure and stops automatic recovery. A later
-transaction or host restart can try again. An incomplete pre-install snapshot
-only restores the original state.
+requests. While the manager lock is busy, it waits 30 seconds between attempts
+without using the retry budget. Other failures are retried after 1, 2, 4, 8, 16
+and 30 seconds. If all seven attempts fail, it logs the failure and stops
+automatic recovery. A later transaction or host restart can try again. An
+incomplete pre-install snapshot only restores the original state.
 The Core HTTP bridge gives package mutations a five-minute deadline so sandbox
 health checks and rollback can finish on slower devices. Older Core versions
 may return an earlier HTTP timeout; the durable journal remains recoverable.

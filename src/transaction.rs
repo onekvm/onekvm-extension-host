@@ -1797,10 +1797,14 @@ mod tests {
     fn verify_native_opkg_cleanup(slow: bool) {
         use std::io::Write;
 
-        let Some((native, prefix)) = native_opkg() else {
-            eprintln!("skip real opkg: OE opkg-native sysroot is unavailable");
+        if std::env::var("ONEKVM_SKIP_REAL_OPKG").as_deref() == Ok("1") {
+            eprintln!("skip real opkg: ONEKVM_SKIP_REAL_OPKG=1");
             return;
-        };
+        }
+        let (native, prefix) = native_opkg().expect(
+            "Missing OE opkg-native sysroot. Set ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS to its \
+             tmp/sysroots-components/x86_64 directory or explicitly skip with ONEKVM_SKIP_REAL_OPKG=1",
+        );
         let root = std::env::temp_dir().join(format!("onekvm-native-cleanup-{}-{slow}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let status = root.join("status");
@@ -1944,8 +1948,8 @@ mod tests {
                 repo.ancestors().flat_map(|ancestor| {
                     [ancestor.join(native), ancestor.join("onekvm-distro").join(native)]
                 }).find(|path| path.join("opkg-native/usr/bin/opkg").is_file())
-            })?;
-        assert!(sysroot.join("opkg-native/usr/bin/opkg").is_file(), "missing opkg-native in {}", sysroot.display());
+            })
+            .filter(|path| path.join("opkg-native/usr/bin/opkg").is_file())?;
         let runner = repo.join("tests/native-opkg.sh");
         Some(("/bin/sh".into(), vec![runner.to_str().unwrap().into(), sysroot.to_str().unwrap().into()]))
     }

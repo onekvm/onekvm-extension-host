@@ -76,11 +76,12 @@ cargo test --locked
 sh tests/test-marketplace-rpc.sh
 ```
 
-The package cleanup tests use OE's native opkg when its x86-64 sysroot is
-available in the workspace. For a build outside the workspace, set
+The package cleanup tests require OE's native opkg and discover its x86-64
+sysroot in the workspace. For a build outside the workspace, set
 `ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS` to the
 `tmp/sysroots-components/x86_64` directory. Run the cleanup tests alone with
-`cargo test --locked real_opkg -- --nocapture`.
+`cargo test --locked real_opkg -- --nocapture`, or explicitly skip them with
+`ONEKVM_SKIP_REAL_OPKG=1`.
 
 The component-owned OpenEmbedded recipe lives in `oe-recipes`.
 It also installs the systemd and D-Bus policy files. The old
@@ -255,6 +256,9 @@ marked for removal by a failed package script. Cleanup removes consumers before
 their dependencies. After 30 seconds it lets the current opkg removal finish
 and defers further removals to the next install or uninstall. An extension
 package operation may have to wait for a slow package script to finish.
+If a support package script hangs, state-changing requests return Busy until
+the script exits or an administrator restarts the device, after which the next
+install or uninstall resumes pending support cleanup.
 Startup recovery retries interrupted extension transactions while the host
 serves requests.
 
