@@ -89,9 +89,10 @@ Payload recovery errors are returned with the retained snapshot location. A
 durable commit marker prevents cleanup failures from rolling back a healthy
 upgrade.
 The host recovers interrupted transactions in the background while serving
-requests. On failure it retries with a delay that doubles from one second
-up to thirty seconds. The next CLI write operation also recovers interrupted
-transactions. An incomplete pre-install snapshot only restores the original state.
+requests. On failure it retries after 1, 2, 4, 8, 16 and 30 seconds. If the
+sixth retry fails, it logs the failure and stops automatic recovery. A later
+transaction or host restart can try again. An incomplete pre-install snapshot
+only restores the original state.
 The Core HTTP bridge gives package mutations a five-minute deadline so sandbox
 health checks and rollback can finish on slower devices. Older Core versions
 may return an earlier HTTP timeout; the durable journal remains recoverable.
@@ -104,9 +105,10 @@ upload or null>}`), starts the unit and reads `<id>.result`
 (`{"ok", "stdout", "error"}`). The job runs in the host's sandbox, is charged to
 its own cgroup and is not bound to `onekvm.service`: it finishes when Core
 restarts or the HTTP request is dropped. A host restarted with Core defers
-startup recovery while a job holds the manager lock, and `Prewarm` and
-`ReconcileAll` return `org.onekvm.ExtensionHost1.Error.Busy` instead of
-waiting on the bus thread; Core retries them.
+startup recovery while a job holds the manager lock. Concurrent state-changing
+D-Bus calls return `org.onekvm.ExtensionHost1.Error.Busy`. Callers can retry
+them after the package operation finishes. Package lifecycle callbacks and
+the marketplace's installation progress query remain available.
 
 A saved enabled state can outlive its installed payload, for example when
 settings are restored after a full system installation. Disabling that missing

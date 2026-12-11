@@ -52,7 +52,12 @@ opkg 安装状态、软件源和架构配置。
 ```sh
 cargo build --release --locked
 cargo test --locked
+sh tests/test-marketplace-rpc.sh
 ```
+
+工作区有 OE 的 x86-64 原生 opkg sysroot 时，清理测试会自动使用它。工作区外的构建可将
+`ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS` 设为 `tmp/sysroots-components/x86_64` 目录。
+可用 `cargo test --locked real_opkg -- --nocapture` 单独运行清理测试。
 
 组件自有 OpenEmbedded 配方位于 `oe-recipes`。它同时安装 systemd
 和 D-Bus 策略。旧 `onekvm-plugin-manager` 包由本包替换并提供升级兼容，其命令名仍

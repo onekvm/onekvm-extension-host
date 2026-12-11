@@ -73,7 +73,14 @@ the probe and are skipped. No stable-to-preview fallback is performed.
 ```sh
 cargo build --release --locked
 cargo test --locked
+sh tests/test-marketplace-rpc.sh
 ```
+
+The package cleanup tests use OE's native opkg when its x86-64 sysroot is
+available in the workspace. For a build outside the workspace, set
+`ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS` to the
+`tmp/sysroots-components/x86_64` directory. Run the cleanup tests alone with
+`cargo test --locked real_opkg -- --nocapture`.
 
 The component-owned OpenEmbedded recipe lives in `oe-recipes`.
 It also installs the systemd and D-Bus policy files. The old

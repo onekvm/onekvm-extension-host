@@ -30,7 +30,7 @@ pub(crate) struct Layout {
     #[cfg(test)]
     remove_support: Option<fn(&Path, &BTreeSet<String>) -> Result<(), String>>,
     #[cfg(test)]
-    rollback: Option<fn(&Snapshot) -> Result<(), String>>,
+    rollback: Option<fn(&Snapshot, bool) -> Result<(), String>>,
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -122,12 +122,15 @@ impl PackageDatabase {
 
 type SupportPackages = BTreeMap<String, PackageIdentity>;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PackageIdentity {
     version: String,
     #[serde(default)]
     architecture: Option<String>,
     installed_time: String,
+    // Older hosts require this field when reading the ledger and journals.
+    #[serde(default)]
+    status: String,
     auto_installed: Option<String>,
     // opkg can reinstall the same version within one Installed-Time tick.
     list_inode: u64,
@@ -148,6 +151,7 @@ impl PackageIdentity {
             version: fields.get("Version")?.clone(),
             architecture: Some(fields.get("Architecture")?.clone()),
             installed_time: fields.get("Installed-Time")?.clone(),
+            status: fields.get("Status")?.clone(),
             auto_installed: fields.get("Auto-Installed").cloned(),
             list_inode: list.ino(),
             list_changed: (list.ctime(), list.ctime_nsec()),
@@ -634,7 +638,7 @@ impl Snapshot {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_rollback(mut self, rollback: fn(&Snapshot) -> Result<(), String>) -> Self {
+    pub(crate) fn with_test_rollback(mut self, rollback: fn(&Snapshot, bool) -> Result<(), String>) -> Self {
         self.layout.rollback = Some(rollback);
         self
     }
@@ -647,7 +651,7 @@ impl Snapshot {
     pub fn rollback(&self, restart: bool) -> Result<(), String> {
         #[cfg(test)]
         if let Some(rollback) = self.layout.rollback {
-            return self.rollback_with(restart, || Ok(()), || Ok(()), || rollback(self));
+            return self.rollback_with(restart, || Ok(()), || Ok(()), || rollback(self, restart));
         }
         self.rollback_with(
             restart,
@@ -982,7 +986,9 @@ fn refresh_support_records(
             (package.identity.matches(&current) || failed_removal).then_some(current)
         });
         if let Some(current) = current {
-            changed |= package.identity != current;
+            changed |= !package.identity.matches(&current)
+                || package.identity.architecture != current.architecture
+                || package.identity.status != current.status;
             package.identity = current;
             true
         } else {
@@ -1031,15 +1037,8 @@ fn collect_unused_support_with(
         // opkg deletes live files and writes the live database together.
         // Check the budget between invocations so its write can finish.
         crate::install::log_install_message(&format!("Removing unused extension dependencies: {names}"));
-        let unchanged = packages.iter().all(|name| {
-            PackageIdentity::read(layout, name, &installed[name])
-                .as_ref() == Some(&ledger.packages[name].identity)
-        });
-        if !unchanged || PackageDatabase::open(layout)? != ledger.database
-            || fs::read_to_string(&layout.status).map_err(|error| error.to_string())? != status
-        {
-            return Err(format!("remove {names}: the active package database changed during support cleanup"));
-        }
+        verify_support_removal(layout, &ledger, &status, &installed, &packages)
+            .map_err(|error| format!("remove {names}: {error}"))?;
         let result = remove(&packages);
         (status, installed) = read_installed()?;
         if PackageDatabase::open(layout)? != ledger.database {
@@ -1052,6 +1051,25 @@ fn collect_unused_support_with(
             return Err(format!("remove {}: opkg still records the packages as installed", remaining.join(", ")));
         }
     }
+}
+
+fn verify_support_removal(
+    layout: &Layout,
+    ledger: &SupportLedger,
+    status: &str,
+    installed: &BTreeMap<String, BTreeMap<String, String>>,
+    packages: &BTreeSet<String>,
+) -> Result<(), String> {
+    let unchanged = packages.iter().all(|name| {
+        PackageIdentity::read(layout, name, &installed[name])
+            .is_some_and(|identity| ledger.packages[name].identity.matches(&identity))
+    });
+    if !unchanged || PackageDatabase::open(layout)? != ledger.database
+        || fs::read_to_string(&layout.status).map_err(|error| error.to_string())? != status
+    {
+        return Err("the active package database changed during support cleanup".into());
+    }
+    Ok(())
 }
 
 fn write_commit_marker(directory: &Path, action: Option<SupportCommit>) -> Result<(), String> {
@@ -1266,12 +1284,18 @@ pub fn recover_for_install(layout: &Layout) -> Result<(), String> {
 }
 
 fn recover_payloads(layout: &Layout, restart: bool, retry: bool) -> Result<(), String> {
-    recover_at(layout, retry, |snapshot| snapshot.rollback_with(
-        false,
-        || snapshot.stop_for_rollback(),
-        || snapshot.restore_payload(),
-        || snapshot.restore_state(restart),
-    ))
+    recover_at(layout, retry, |snapshot| {
+        #[cfg(test)]
+        if let Some(restore) = snapshot.layout.rollback {
+            return snapshot.rollback_with(false, || Ok(()), || Ok(()), || restore(&snapshot, restart));
+        }
+        snapshot.rollback_with(
+            false,
+            || snapshot.stop_for_rollback(),
+            || snapshot.restore_payload(),
+            || snapshot.restore_state(restart),
+        )
+    })
 }
 
 /// Restore interrupted payload changes and restart enabled extensions without
@@ -1337,6 +1361,71 @@ pub(crate) fn test_support_record(root: &Path, name: &str, dependencies: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn support_removal_refuses_a_plan_after_the_live_database_changes() {
+        let root = std::env::temp_dir().join(format!("onekvm-stale-removal-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = test_support_record(&root, "support", "");
+        fs::write(root.join("status"), &status).unwrap();
+        let snapshot = Snapshot::test_fixture(&root, "fixture", Operation::Change, |_, _| unreachable!());
+        let layout = &snapshot.layout;
+        let installed = present_packages(&status).unwrap();
+        let identity = PackageIdentity::read(layout, "support", &installed["support"]).unwrap();
+        let ledger = SupportLedger {
+            database: PackageDatabase::open(layout).unwrap(),
+            packages: BTreeMap::from([("support".into(), ManagedPackage { identity, owner: None })]),
+        };
+        let packages = BTreeSet::from(["support".into()]);
+        verify_support_removal(layout, &ledger, &status, &installed, &packages).unwrap();
+
+        let changed = format!("{status}{}", test_support_record(&root, "new-consumer", "Depends: support\n"));
+        fs::write(&layout.status, &changed).unwrap();
+        assert!(verify_support_removal(layout, &ledger, &status, &installed, &packages).is_err());
+        assert_eq!(fs::read_to_string(&layout.status).unwrap(), changed);
+        fs::write(&layout.status, &status).unwrap();
+        fs::rename(layout.info.join("support.list"), layout.info.join("old.list")).unwrap();
+        test_support_record(&root, "support", "");
+        assert!(verify_support_removal(layout, &ledger, &status, &installed, &packages).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_support_identity_can_be_read_by_hosts_that_require_status() {
+        #[derive(Deserialize)]
+        struct EarlierIdentity { status: String }
+
+        let mut old = serde_json::json!({
+            "version": "1",
+            "installed_time": "100",
+            "status": "install ok installed",
+            "auto_installed": null,
+            "list_inode": 1,
+            "list_changed": [2, 3],
+        });
+        let new = serde_json::from_value::<PackageIdentity>(old.clone()).unwrap();
+        let saved = serde_json::to_value(&new).unwrap();
+        let earlier: EarlierIdentity = serde_json::from_value(saved).unwrap();
+        assert_eq!(earlier.status, "install ok installed");
+        old.as_object_mut().unwrap().remove("status");
+        assert!(new.matches(&serde_json::from_value(old).unwrap()));
+    }
+
+    #[test]
+    fn startup_recovery_requests_restart_of_the_restored_extension() {
+        let root = std::env::temp_dir().join(format!("onekvm-recovery-restart-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("status"), "").unwrap();
+        let snapshot = Snapshot::test_fixture(&root, "fixture", Operation::Change, |_, _| unreachable!())
+            .with_test_rollback(|snapshot, restart| {
+                assert!(restart);
+                fs::write(snapshot.rollback_fixture_root().join("restart"), "").map_err(|err| err.to_string())
+            });
+        recover_startup(&snapshot.layout).unwrap();
+        assert!(root.join("restart").exists());
+        assert!(!snapshot.directory().exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn startup_defers_cleanup_and_keeps_shared_support_until_last_user_is_removed() {
@@ -1708,6 +1797,10 @@ mod tests {
     fn verify_native_opkg_cleanup(slow: bool) {
         use std::io::Write;
 
+        let Some((native, prefix)) = native_opkg() else {
+            eprintln!("skip real opkg: OE opkg-native sysroot is unavailable");
+            return;
+        };
         let root = std::env::temp_dir().join(format!("onekvm-native-cleanup-{}-{slow}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let status = root.join("status");
@@ -1724,13 +1817,13 @@ mod tests {
             "arch all 1\n",
         ).unwrap();
         writeln!(OpenOptions::new().append(true).open(&config).unwrap(), "option lock_file /opkg.lock").unwrap();
-        let native = std::env::var("ONEKVM_TEST_NATIVE_OPKG").unwrap();
         let opkg = |command: &str, names: &[String]| {
-            let mut args = [
+            let mut args = prefix.clone();
+            args.extend([
                 "--offline-root", root.to_str().unwrap(), "--force-postinstall",
                 "--tmp-dir", root.to_str().unwrap(), "--conf", config.to_str().unwrap(),
                 "--no-install-recommends", command,
-            ].map(str::to_owned).to_vec();
+            ].map(str::to_owned));
             args.extend_from_slice(names);
             sys::run_to_completion(&native, &args)
         };
@@ -1837,14 +1930,32 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn native_opkg() -> Option<(String, Vec<String>)> {
+        if let Ok(command) = std::env::var("ONEKVM_TEST_NATIVE_OPKG") {
+            return Some((command, Vec::new()));
+        }
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sysroot = std::env::var_os("ONEKVM_OPKG_NATIVE_SYSROOT_COMPONENTS").map(PathBuf::from)
+            .or_else(|| {
+                if !cfg!(target_arch = "x86_64") {
+                    return None;
+                }
+                let native = ".oe/build/tmp/sysroots-components/x86_64";
+                repo.ancestors().flat_map(|ancestor| {
+                    [ancestor.join(native), ancestor.join("onekvm-distro").join(native)]
+                }).find(|path| path.join("opkg-native/usr/bin/opkg").is_file())
+            })?;
+        assert!(sysroot.join("opkg-native/usr/bin/opkg").is_file(), "missing opkg-native in {}", sysroot.display());
+        let runner = repo.join("tests/native-opkg.sh");
+        Some(("/bin/sh".into(), vec![runner.to_str().unwrap().into(), sysroot.to_str().unwrap().into()]))
+    }
+
     #[test]
-    #[ignore = "requires native opkg 0.9.0"]
     fn real_opkg_prerm_exit_keeps_live_database_and_payload_consistent() {
         verify_native_opkg_cleanup(false);
     }
 
     #[test]
-    #[ignore = "requires native opkg 0.9.0"]
     fn real_opkg_slow_prerm_finishes_before_cleanup_defers_remaining_packages() {
         verify_native_opkg_cleanup(true);
     }

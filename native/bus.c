@@ -38,14 +38,15 @@
 
 int onekvm_host_apply_config(void *host, const char *id, uint64_t revision,
                              const char *settings, char **keys, size_t nkeys,
-                             char **err);
+                             int manager_fd, char **err);
 int onekvm_host_simple(void *host, const char *method, const char *id,
-                       uint64_t revision, char **err);
+                       uint64_t revision, int manager_fd, char **err);
 int onekvm_host_prewarm(void *host, char **err);
 int onekvm_host_reconcile_all(void *host, const char *generation, char **err);
 int onekvm_host_invoke(void *host, const char *id, const char *method,
                        const char *request, char **response, char **err);
 void onekvm_host_core_lost(void *host);
+bool onekvm_host_package_install_active(void);
 
 int onekvm_helper_set_address(void *helper, const char *name);
 int onekvm_helper_ping(void *helper, char **id, char **err);
@@ -1178,10 +1179,18 @@ struct host_server {
     int status;
 };
 
+static bool package_request_active(const struct host_server *server) {
+    return server->pending || onekvm_host_package_install_active();
+}
+
 static int host_apply_config(sd_bus_message *message, void *userdata, sd_bus_error *error) {
     struct host_server *server = userdata;
+    bool manager_callback = sd_bus_message_is_method_call(message, HOST_IFACE, "ManagerApplyConfig");
+    if (!manager_callback && package_request_active(server))
+        return fail_status(error, 1, NULL);
     const char *id = NULL, *settings = NULL;
     uint64_t revision = 0;
+    int manager_fd = -1;
     char **keys = NULL;
     size_t nkeys = 0;
     char *err = NULL;
@@ -1191,25 +1200,36 @@ static int host_apply_config(sd_bus_message *message, void *userdata, sd_bus_err
     result = read_string_array(message, &keys, &nkeys);
     if (result < 0)
         return result;
-    result = onekvm_host_apply_config(server->host, id, revision, settings, keys, nkeys, &err);
+    if (manager_callback)
+        result = sd_bus_message_read(message, "h", &manager_fd);
+    if (result >= 0)
+        result = onekvm_host_apply_config(server->host, id, revision, settings, keys, nkeys,
+                                          manager_fd, &err);
     free_string_array(keys, nkeys);
     if (result != 0)
-        return fail(error, err);
+        return fail_status(error, result, err);
     free(err);
     return sd_bus_reply_method_return(message, "");
 }
 
 static int host_simple(sd_bus_message *message, void *userdata, sd_bus_error *error) {
     struct host_server *server = userdata;
+    const char *method = sd_bus_message_get_member(message);
+    bool manager_callback = strcmp(method, "ManagerLifecycle") == 0;
+    if (!manager_callback && package_request_active(server))
+        return fail_status(error, 1, NULL);
     const char *id = NULL;
     uint64_t revision = 0;
+    int manager_fd = -1;
     char *err = NULL;
-    int result = sd_bus_message_read(message, "st", &id, &revision);
+    int result = manager_callback
+        ? sd_bus_message_read(message, "ssth", &method, &id, &revision, &manager_fd)
+        : sd_bus_message_read(message, "st", &id, &revision);
     if (result < 0)
         return result;
-    result = onekvm_host_simple(server->host, sd_bus_message_get_member(message), id, revision, &err);
+    result = onekvm_host_simple(server->host, method, id, revision, manager_fd, &err);
     if (result != 0)
-        return fail(error, err);
+        return fail_status(error, result, err);
     free(err);
     return sd_bus_reply_method_return(message, "");
 }
@@ -1221,7 +1241,7 @@ static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_er
     int result = sd_bus_message_read(message, "s", &generation);
     if (result < 0)
         return result;
-    result = onekvm_host_reconcile_all(server->host, generation, &err);
+    result = package_request_active(server) ? 1 : onekvm_host_reconcile_all(server->host, generation, &err);
     /* Always mark the Type=notify unit ready after the first reconcile attempt.
      * A single extension failure (e.g. transient unit start) must not leave the
      * host activating until TimeoutStartSec and block the rest of the system. */
@@ -1242,6 +1262,8 @@ static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_er
 
 static int host_prewarm(sd_bus_message *message, void *userdata, sd_bus_error *error) {
     struct host_server *server = userdata;
+    if (package_request_active(server))
+        return fail_status(error, 1, NULL);
     char *err = NULL;
     int result = onekvm_host_prewarm(server->host, &err);
     if (result != 0)
@@ -1298,8 +1320,8 @@ static int host_invoke(sd_bus_message *message, void *userdata, sd_bus_error *er
     if (result < 0)
         return result;
     if (is_marketplace_job(id, method)) {
-        if (server->pending)
-            return fail_status(error, 1, strdup("another marketplace package request is running"));
+        if (package_request_active(server))
+            return fail_status(error, 1, NULL);
         // Package jobs can call this host to quiesce or restore an extension.
         // Keep servicing the bus while the job runs on its own connection.
         server->pending = sd_bus_message_ref(message);
@@ -1313,10 +1335,13 @@ static int host_invoke(sd_bus_message *message, void *userdata, sd_bus_error *er
         }
         return 1;
     }
+    if (package_request_active(server) &&
+        (strcmp(id, "plugin-marketplace") != 0 || strcmp(method, "install_progress") != 0))
+        return fail_status(error, 1, NULL);
     result = onekvm_host_invoke(server->host, id, method, request, &response, &err);
     if (result != 0) {
         free(response);
-        return fail(error, err);
+        return fail_status(error, result, err);
     }
     free(err);
     result = sd_bus_reply_method_return(message, "s", response ? response : "null");
@@ -1337,6 +1362,8 @@ static int on_name_owner(sd_bus_message *message, void *userdata, sd_bus_error *
 static const sd_bus_vtable host_vtable[] = {
     SD_BUS_VTABLE_START(0),
     SD_BUS_METHOD("ApplyConfig", "stsas", "", host_apply_config, 0),
+    SD_BUS_METHOD("ManagerApplyConfig", "stsash", "", host_apply_config, 0),
+    SD_BUS_METHOD("ManagerLifecycle", "ssth", "", host_simple, 0),
     SD_BUS_METHOD("ArchiveUpdateData", "st", "", host_simple, 0),
     SD_BUS_METHOD("CaptureTransaction", "st", "", host_simple, 0),
     SD_BUS_METHOD("RestoreTransaction", "st", "", host_simple, 0),
@@ -1906,17 +1933,20 @@ static int cli_set_error(char **err, const char *text) {
 }
 
 int onekvm_cli_host_simple_timeout(const char *method, const char *id, uint64_t revision,
-                                   uint64_t timeout_usec, char **err) {
+                                   int manager_fd, uint64_t timeout_usec, char **err) {
     sd_bus *bus = NULL;
     sd_bus_error error = SD_BUS_ERROR_NULL;
     sd_bus_message *message = NULL;
     int result = sd_bus_default_system(&bus);
     if (result < 0)
         return cli_set_error(err, strerror(-result));
-    result = sd_bus_message_new_method_call(bus, &message, HOST_NAME, HOST_PATH, HOST_IFACE, method);
+    result = sd_bus_message_new_method_call(
+        bus, &message, HOST_NAME, HOST_PATH, HOST_IFACE, manager_fd >= 0 ? "ManagerLifecycle" : method);
     if (result < 0)
         goto out;
-    result = sd_bus_message_append(message, "st", id, revision);
+    result = manager_fd >= 0
+        ? sd_bus_message_append(message, "ssth", method, id, revision, manager_fd)
+        : sd_bus_message_append(message, "st", id, revision);
     if (result < 0)
         goto out;
     result = sd_bus_call(bus, message, timeout_usec, &error, NULL);
@@ -1929,8 +1959,9 @@ out:
     return result < 0 ? result : 0;
 }
 
-int onekvm_cli_host_simple(const char *method, const char *id, uint64_t revision, char **err) {
-    return onekvm_cli_host_simple_timeout(method, id, revision, 35000000, err);
+int onekvm_cli_host_simple(const char *method, const char *id, uint64_t revision,
+                           int manager_fd, char **err) {
+    return onekvm_cli_host_simple_timeout(method, id, revision, manager_fd, 35000000, err);
 }
 
 int onekvm_cli_host_invoke(const char *id, const char *method, const char *request, char **response,
@@ -1969,7 +2000,7 @@ out:
 }
 
 int onekvm_cli_host_apply_config(const char *id, uint64_t revision, const char *settings, char **keys,
-                                 size_t nkeys, char **err) {
+                                 size_t nkeys, int manager_fd, char **err) {
     sd_bus *bus = NULL;
     sd_bus_error error = SD_BUS_ERROR_NULL;
     sd_bus_message *message = NULL;
@@ -1977,7 +2008,7 @@ int onekvm_cli_host_apply_config(const char *id, uint64_t revision, const char *
     if (result < 0)
         return cli_set_error(err, strerror(-result));
     result = sd_bus_message_new_method_call(bus, &message, HOST_NAME, HOST_PATH, HOST_IFACE,
-                                            "ApplyConfig");
+                                            manager_fd >= 0 ? "ManagerApplyConfig" : "ApplyConfig");
     if (result < 0)
         goto out;
     result = sd_bus_message_append(message, "sts", id, revision, settings ? settings : "{}");
@@ -1986,6 +2017,11 @@ int onekvm_cli_host_apply_config(const char *id, uint64_t revision, const char *
     result = append_string_array(message, keys, nkeys);
     if (result < 0)
         goto out;
+    if (manager_fd >= 0) {
+        result = sd_bus_message_append(message, "h", manager_fd);
+        if (result < 0)
+            goto out;
+    }
     result = sd_bus_call(bus, message, 35000000, &error, NULL);
     if (result < 0)
         result = cli_set_error(err, sd_bus_error_is_set(&error) ? error.message : strerror(-result));

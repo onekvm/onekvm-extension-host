@@ -501,6 +501,10 @@ pub fn install_package(name: &str) -> Result<(), String> {
     install_package_with_options(name, true, 0, None)
 }
 
+pub(crate) fn install_job_active() -> bool {
+    lock_progress().active
+}
+
 pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
     let package_name = resolve_extension_package(name)?;
     crate::network_policy::require("extensions")?;
@@ -1378,7 +1382,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let status = root.join("status");
         let marker = root.join("rolled-back");
-        let rollback = |snapshot: &Snapshot| {
+        let rollback = |snapshot: &Snapshot, _restart| {
             std::fs::write(snapshot.rollback_fixture_root().join("rolled-back"), "restored")
                 .map_err(|err| err.to_string())
         };

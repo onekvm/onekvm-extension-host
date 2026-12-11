@@ -169,22 +169,19 @@ pub(crate) fn cached_ipks(cache: &Path) -> Result<Vec<PathBuf>, String> {
 
     let mut files = Vec::new();
     for entry in fs::read_dir(cache).map_err(|err| format!("read opkg cache: {err}"))? {
-        let entry = entry.map_err(|err| err.to_string())?;
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if !fs::metadata(&path).map_err(|err| format!("inspect {}: {err}", path.display()))?.is_file() {
+        if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
             continue;
         }
+        let Ok(mut file) = fs::File::open(&path) else { continue };
         if is_ipk_path(&path) {
             files.push(path);
             continue;
         }
-        let mut file = fs::File::open(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
         let mut magic = [0; 8];
-        match file.read_exact(&mut magic) {
-            Ok(()) if &magic == b"!<arch>\n" => files.push(path),
-            Ok(()) => (),
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => (),
-            Err(err) => return Err(format!("read {}: {err}", path.display())),
+        if file.read_exact(&mut magic).is_ok() && &magic == b"!<arch>\n" {
+            files.push(path);
         }
     }
     Ok(files)
@@ -640,6 +637,7 @@ mod tests {
         let cached = fixture_with_control(&cache, &full[..123], &frontend, "1", "", None);
         assert!(!is_ipk_path(&cached));
         fs::write(cache.join("index.asc"), b"fixture signature").unwrap();
+        std::os::unix::fs::symlink(cache.join("missing"), cache.join("broken.ipk")).unwrap();
         assert_eq!(cached_ipks(&cache).unwrap(), [cached.clone()]);
         let info = crate::ipk::PackageInfo {
             name: frontend.clone(),

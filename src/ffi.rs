@@ -48,9 +48,10 @@ pub unsafe extern "C" fn onekvm_host_apply_config(
     settings: *const c_char,
     keys: *mut *mut c_char,
     nkeys: usize,
+    manager_fd: c_int,
     err: *mut *mut c_char,
 ) -> c_int {
-    let result = (|| {
+    let result = crate::sys::with_host_lock(manager_fd, || {
         let host = host_ref(host)?;
         let _settings = cstr(settings)?;
         let changed = keys_from(keys, nkeys)?;
@@ -65,14 +66,8 @@ pub unsafe extern "C" fn onekvm_host_apply_config(
             None,
         )
         .map(|_| ())
-    })();
-    match result {
-        Ok(()) => 0,
-        Err(message) => {
-            err_ptr(err, message);
-            -1
-        }
-    }
+    });
+    lock_status(result, err)
 }
 
 #[no_mangle]
@@ -81,9 +76,10 @@ pub unsafe extern "C" fn onekvm_host_simple(
     method: *const c_char,
     id: *const c_char,
     revision: u64,
+    manager_fd: c_int,
     err: *mut *mut c_char,
 ) -> c_int {
-    let result = (|| {
+    let result = crate::sys::with_host_lock(manager_fd, || {
         let host = host_ref(host)?;
         let method = cstr(method)?;
         if method == "LoadNetworkModule" {
@@ -118,14 +114,8 @@ pub unsafe extern "C" fn onekvm_host_simple(
             other => return Err(format!("unsupported host method {other}")),
         };
         host::apply(host, cstr(id)?, revision, event, reason, &[], "", None).map(|_| ())
-    })();
-    match result {
-        Ok(()) => 0,
-        Err(message) => {
-            err_ptr(err, message);
-            -1
-        }
-    }
+    });
+    lock_status(result, err)
 }
 
 #[no_mangle]
@@ -134,13 +124,15 @@ pub unsafe extern "C" fn onekvm_host_reconcile_all(
     generation: *const c_char,
     err: *mut *mut c_char,
 ) -> c_int {
-    let result = host_ref(host).and_then(|host| host::reconcile_all(host, cstr(generation)?));
+    let result = crate::sys::try_with_inventory_lock(|| {
+        host_ref(host).and_then(|host| host::reconcile_all(host, cstr(generation)?))
+    });
     lock_status(result, err)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn onekvm_host_prewarm(host: *mut c_void, err: *mut *mut c_char) -> c_int {
-    let result = host_ref(host).and_then(|_| host::prewarm());
+    let result = crate::sys::try_with_inventory_lock(|| host_ref(host).and_then(|_| host::prewarm()));
     lock_status(result, err)
 }
 
@@ -170,7 +162,7 @@ pub unsafe extern "C" fn onekvm_host_invoke(
     response: *mut *mut c_char,
     err: *mut *mut c_char,
 ) -> c_int {
-    let result = (|| {
+    let invoke = || {
         let host = host_ref(host)?;
         let raw = cstr(request)?;
         let request = if raw.is_empty() {
@@ -196,17 +188,24 @@ pub unsafe extern "C" fn onekvm_host_invoke(
         } else {
             serde_json::to_string(&value).unwrap_or_else(|_| "null".into())
         })
-    })();
+    };
+    // Package requests acquire the manager lock in their own worker. The
+    // progress query reads only the job's progress snapshot.
+    let independent = cstr(id) == Ok("plugin-marketplace")
+        && matches!(cstr(method), Ok("install_package" | "remove_package" | "install_progress"));
+    let result = if independent { invoke() } else { crate::sys::try_with_inventory_lock(invoke) };
     match result {
         Ok(text) => {
             unsafe { *response = CString::new(text).unwrap_or_default().into_raw() };
             0
         }
-        Err(message) => {
-            err_ptr(err, message);
-            -1
-        }
+        Err(message) => lock_status(Err(message), err),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn onekvm_host_package_install_active() -> bool {
+    crate::install::install_job_active()
 }
 
 #[no_mangle]

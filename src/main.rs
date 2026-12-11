@@ -109,11 +109,17 @@ fn retry_startup_recovery(
     wait: impl Fn(std::time::Duration),
 ) {
     use std::time::Duration;
-    let mut delay = Duration::from_secs(1);
-    while let Err(err) = attempt() {
-        eprintln!("extension host: recovery pending, retry in {} s: {err}", delay.as_secs());
-        wait(delay);
-        delay = (delay * 2).min(Duration::from_secs(30));
+    for seconds in [1, 2, 4, 8, 16, 30] {
+        match attempt() {
+            Ok(()) => return,
+            Err(err) => {
+                eprintln!("extension host: recovery pending, retry in {seconds} s: {err}");
+                wait(Duration::from_secs(seconds));
+            }
+        }
+    }
+    if let Err(err) = attempt() {
+        eprintln!("extension host: automatic recovery stopped after 7 attempts: {err}; will try again on a later extension transaction or host restart");
     }
 }
 
@@ -168,15 +174,30 @@ mod tests {
     }
 
     #[test]
-    fn startup_backoff_stops_after_success_and_caps_the_delay() {
+    fn startup_backoff_stops_after_success() {
         use std::cell::{Cell, RefCell};
         let attempts = Cell::new(0);
         let delays = RefCell::new(Vec::new());
         super::retry_startup_recovery(|| {
             attempts.set(attempts.get() + 1);
-            if attempts.get() == 9 { Ok(()) } else { Err("still pending".into()) }
+            if attempts.get() == 3 { Ok(()) } else { Err("still pending".into()) }
         }, |duration| delays.borrow_mut().push(duration.as_secs()));
-        assert_eq!(*delays.borrow(), [1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(*delays.borrow(), [1, 2]);
+    }
+
+    #[test]
+    fn startup_recovery_stops_after_six_retries_for_a_permanent_error() {
+        use std::cell::{Cell, RefCell};
+        let attempts = Cell::new(0);
+        let delays = RefCell::new(Vec::new());
+        super::retry_startup_recovery(|| {
+            attempts.set(attempts.get() + 1);
+            assert!(attempts.get() <= 7, "startup recovery did not stop");
+            Err("permanent error".into())
+        }, |duration| delays.borrow_mut().push(duration.as_secs()));
+        assert_eq!(attempts.get(), 7);
+        assert_eq!(*delays.borrow(), [1, 2, 4, 8, 16, 30]);
     }
 
     #[test]
