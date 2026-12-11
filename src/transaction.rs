@@ -146,11 +146,15 @@ impl Snapshot {
         if !paths::valid_id(id) {
             return Err("invalid transaction extension id".into());
         }
-        if Path::new(ROOT).join(id).exists() {
+        Self::begin_at(id, privileged, Layout::default(), state::read_state(id)?, paths::state_path(id).exists())
+    }
+
+    fn begin_at(id: &str, privileged: bool, layout: Layout, state: PluginState, state_exists: bool) -> Result<Self, String> {
+        if layout.root.join(id).exists() {
             return Err(format!("unfinished extension transaction: {id}"));
         }
-        let full_status = fs::read_to_string(STATUS).map_err(|error| format!("snapshot opkg status: {error}"))?;
-        let mut packages = owned_packages(&full_status, id, &Layout::default());
+        let full_status = fs::read_to_string(&layout.status).map_err(|error| format!("snapshot opkg status: {error}"))?;
+        let mut packages = owned_packages(&full_status, id, &layout);
         if privileged {
             packages.insert(privileged_runtime::PACKAGE.into());
         }
@@ -160,10 +164,10 @@ impl Snapshot {
             .collect::<Vec<_>>()
             .join("\n\n");
         let snapshot = Self {
-            layout: Layout::default(),
+            layout,
             id: id.into(),
-            state: state::read_state(id)?,
-            state_exists: paths::state_path(id).exists(),
+            state,
+            state_exists,
             prepared: false,
             packages,
             status,
@@ -206,9 +210,12 @@ impl Snapshot {
                 ("privileged-payload", &self.layout.privileged.payload),
                 ("privileged-state", &self.layout.privileged.state),
             ] {
-                if path.exists() {
-                    archive.append_dir_all(key, path).map_err(|e| e.to_string())?;
-                }
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => archive.append_dir_all(key, path),
+                    Ok(_) => archive.append_path_with_name(path, key),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.to_string()),
+                }.map_err(|e| e.to_string())?;
             }
             let record = &self.layout.privileged.record;
             if record.exists() {
@@ -294,6 +301,10 @@ impl Snapshot {
         self.restore_payload_local()
     }
     fn restore_payload_local(&self) -> Result<(), String> {
+        self.restore_payload_with(sys::run)
+    }
+
+    fn restore_payload_with(&self, run: impl Fn(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
         let _lock = self.payload_lock()?;
         for path in [
             self.layout.apps.join(&self.id),
@@ -306,7 +317,7 @@ impl Snapshot {
         let status = fs::read_to_string(&self.layout.status)
             .map_err(|error| format!("read opkg status for rollback: {error}"))?;
         if self.privileged {
-            privileged_runtime::clear(&self.layout.privileged)?;
+            privileged_runtime::clear_layout(&self.layout.privileged, run)?;
         }
         let mut packages = owned_packages(&status, &self.id, &self.layout);
         packages.extend(self.packages.iter().cloned());
@@ -596,6 +607,62 @@ mod tests {
         drop(second);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn privileged_rollback_restores_runtime_records_and_archived_paths() {
+        let root = std::env::temp_dir().join(format!("onekvm-privileged-rollback-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let privileged = privileged_runtime::Layout {
+            payload: root.join("payload"), record: root.join("metadata/runtime.json"),
+            state: root.join("state"), volatile: root.join("volatile"), units: root.join("units"),
+        };
+        let layout = Layout {
+            root: root.join("transactions"), apps: root.join("apps"), data: root.join("data"),
+            info: root.join("info"), status: root.join("status"), privileged: privileged.clone(),
+        };
+        let runtime = privileged_runtime::PACKAGE;
+        let runtime_info = layout.info.join(format!("{runtime}.list"));
+        let old = format!("Package: onekvm-extension-samba\nVersion: 1\nStatus: install ok installed\n\nPackage: {runtime}\nVersion: 1\nStatus: install ok installed\n\nPackage: unrelated\nVersion: 1\nStatus: install ok installed\n\n");
+        fs::write(&layout.status, &old).unwrap();
+        for (path, contents, mode) in [
+            (privileged.payload.join("bin/manager"), b"old manager".as_slice(), 0o755),
+            (privileged.state.join("db"), b"old database", 0o600),
+            (privileged.record.clone(), b"old authentication record", 0o600),
+            (runtime_info.clone(), b"old opkg list", 0o644),
+        ] {
+            sys::atomic_write(&path, contents, mode).unwrap();
+        }
+        let mut snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), true).unwrap();
+        assert!(snapshot.packages.contains(runtime));
+        snapshot.capture_local().unwrap();
+
+        fs::write(&layout.status, old.replace("Version: 1", "Version: 2")
+            .replace("Package: unrelated\nVersion: 2", "Package: unrelated\nVersion: 1")
+            + "Package: pending\nStatus: install prefer not-installed\n\n").unwrap();
+        fs::write(&runtime_info, b"new list").unwrap();
+        fs::write(&privileged.record, b"new authentication record").unwrap();
+        fs::write(privileged.state.join("db"), b"new database").unwrap();
+        fs::write(privileged.payload.join("bin/manager"), b"new manager").unwrap();
+        sys::atomic_write(&privileged.volatile.join("socket"), b"fixture", 0o600).unwrap();
+        let unit = privileged.units.join(privileged_runtime::MANAGER);
+        sys::atomic_write(&unit, b"new generated unit", 0o644).unwrap();
+
+        snapshot.restore_payload_with(|program, args| {
+            assert_eq!(program, "/bin/systemctl");
+            assert_eq!(args, ["daemon-reload"]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read_to_string(layout.status).unwrap(), old);
+        assert_eq!(fs::read(runtime_info).unwrap(), b"old opkg list");
+        assert_eq!(fs::read(&privileged.record).unwrap(), b"old authentication record");
+        assert_eq!(fs::read(privileged.state.join("db")).unwrap(), b"old database");
+        let manager = privileged.payload.join("bin/manager");
+        assert_eq!(fs::read(&manager).unwrap(), b"old manager");
+        assert_eq!(fs::metadata(manager).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(!unit.exists());
+        assert!(!privileged.volatile.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn same_version_rollback_restores_payload_data_and_only_its_package_records() {
         let root = std::env::temp_dir().join(format!("onekvm-transaction-{}", std::process::id()));

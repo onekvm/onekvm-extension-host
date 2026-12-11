@@ -101,12 +101,9 @@ pub fn is_candidate(fields: &BTreeMap<String, String>) -> bool {
     fields.get("Package").is_some_and(|name| name == PACKAGE) || fields.contains_key(TYPE_FIELD)
 }
 
-/// Detect old records before opkg can execute any of their upgrade/removal hooks.
-pub fn check_previous(
-    status: &str,
-    info: &Path,
-    layout: &Layout,
-) -> Result<Option<Runtime>, String> {
+const LEGACY_REMOVAL: &str = "Legacy Samba runtime is present. As root, run `opkg remove onekvm-extension-samba onekvm-samba-runtime`, then install Samba again. This manual removal runs the old package's removal scripts once.";
+
+fn previous_record(status: &str, info: &Path, layout: &Layout) -> Result<Option<Runtime>, String> {
     let installed = status
         .split("\n\n")
         .filter_map(|part| parse_control(part.as_bytes()).ok())
@@ -116,20 +113,89 @@ pub fn check_previous(
                     .get("Status")
                     .is_some_and(|state| !state.ends_with(" not-installed"))
         });
-    let legacy = || {
-        "Legacy Samba runtime is present. Boot a clean OneKVM image or have an administrator remove the legacy package and its hooks before installing Samba".to_string()
-    };
-    crate::package_policy::reject_installed_scripts(info, PACKAGE).map_err(|_| legacy())?;
-    check_package_directories(layout)?;
+    crate::package_policy::reject_installed_scripts(info, PACKAGE)
+        .map_err(|_| LEGACY_REMOVAL.to_string())?;
     if installed {
-        let record = read_record(layout).map_err(|_| legacy())?;
-        verify_files(layout, &record)?;
-        return Ok(Some(record));
+        return read_record(layout).map(Some).map_err(|_| {
+            format!("Samba runtime has no valid authentication record. {LEGACY_REMOVAL}")
+        });
     }
     if layout.record.exists() || layout.payload.exists() {
         return Err("Samba privileged runtime files are present without an opkg record".into());
     }
     Ok(None)
+}
+
+/// Refuse a damaged installation before replacing or starting its payload.
+pub fn check_previous(
+    status: &str,
+    info: &Path,
+    layout: &Layout,
+) -> Result<Option<Runtime>, String> {
+    let previous = previous_record(status, info, layout)?;
+    if let Some(runtime) = &previous {
+        verify_files(layout, runtime)?;
+    } else {
+        check_package_directories(layout)?;
+    }
+    Ok(previous)
+}
+
+pub struct Removal {
+    pub drift: Option<String>,
+}
+
+pub fn check_removal(
+    status: &str,
+    info: &Path,
+    layout: &Layout,
+) -> Result<Option<Removal>, String> {
+    let Some(runtime) = previous_record(status, info, layout)? else {
+        return Ok(None);
+    };
+    // A shared parent outside the runtime payload must be safe even when
+    // one of the package's own paths has changed type or content.
+    let parent = layout
+        .payload
+        .parent()
+        .ok_or("missing privileged runtime parent")?;
+    check_directory(parent)?;
+    let drift = verify_files(layout, &runtime)
+        .and_then(|()| {
+            for unit in [MANAGER, SMBD] {
+                let path = layout.units.join(unit);
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(_)
+                        if crate::feed_keys::root_owned_source(&path)
+                            && runtime.files.get(&format!("systemd/{unit}"))
+                                == Some(&hash(&path)?) => {}
+                    _ => {
+                        return Err(format!(
+                            "generated unit {unit} differs from the release package"
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        })
+        .err();
+    Ok(Some(Removal { drift }))
+}
+
+pub fn quarantine_units(
+    layout: &Layout,
+    run: impl Fn(&str, &[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    // Reload host-written definitions before stopping services. Previously
+    // loaded unit directives (including stop hooks) must not invoke drifted files.
+    for unit in [MANAGER, SMBD] {
+        remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
+        let path = layout.units.join(unit);
+        remove_owned_path(&path)?;
+        sys::atomic_write(&path, b"[Service]\nExecStart=/bin/false\n", 0o644)?;
+    }
+    run("/bin/systemctl", &["daemon-reload".into()])
 }
 
 fn read_record(layout: &Layout) -> Result<Runtime, String> {
@@ -140,8 +206,17 @@ fn read_record(layout: &Layout) -> Result<Runtime, String> {
         .map_err(|err| format!("read Samba privileged runtime record: {err}"))
 }
 
-// Called only after matching the IPK bytes to a signed release index.
-pub fn inspect(path: &Path) -> Result<Runtime, String> {
+pub fn inspect_release(
+    path: &Path,
+    release: &crate::feed_keys::ReleasePackages,
+) -> Result<Runtime, String> {
+    if !release.covers(&hash(path)?) {
+        return Err(RELEASE_FEED_REQUIRED.into());
+    }
+    inspect(path)
+}
+
+fn inspect(path: &Path) -> Result<Runtime, String> {
     let members = ipk::read_ar(path.to_str().ok_or("invalid privileged runtime path")?)?;
     if members.get("debian-binary").map(Vec::as_slice) != Some(b"2.0\n") {
         return Err("unsupported privileged runtime IPK format".into());
@@ -284,19 +359,24 @@ fn check_package_directories(layout: &Layout) -> Result<(), String> {
         layout.payload.join("tmpfiles.d"),
     ];
     for path in &paths {
-        match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(format!(
-                    "unsafe privileged runtime directory {}",
-                    path.display()
-                ))
-            }
-        }
+        check_directory(path)?;
     }
     Ok(())
+}
+
+fn check_directory(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 =>
+        {
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(format!(
+            "unsafe privileged runtime directory {}",
+            path.display()
+        )),
+    }
 }
 
 fn verify_files(layout: &Layout, runtime: &Runtime) -> Result<(), String> {
@@ -418,6 +498,11 @@ pub fn stop(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn remove_owned_path(path: &Path) -> Result<(), String> {
+    crate::install::remove_extension_tree(path)
+        .map_err(|error| format!("remove {}: {error}", path.display()))
+}
+
 pub fn clear(layout: &Layout) -> Result<(), String> {
     clear_layout(layout, sys::run)
 }
@@ -426,24 +511,12 @@ pub(crate) fn clear_layout(
     layout: &Layout,
     run: impl Fn(&str, &[String]) -> Result<(), String>,
 ) -> Result<(), String> {
-    for path in [layout.units.join(MANAGER), layout.units.join(SMBD)] {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("remove {}: {error}", path.display())),
-        }
+    for unit in [MANAGER, SMBD] {
+        remove_owned_path(&layout.units.join(unit))?;
+        remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
     }
-    for path in [
-        &layout.volatile,
-        &layout.state,
-        &layout.payload,
-        &layout.units.join(format!("{SMBD}.d")),
-    ] {
-        match fs::remove_dir_all(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("remove {}: {error}", path.display())),
-        }
+    for path in [&layout.volatile, &layout.state, &layout.payload] {
+        remove_owned_path(path)?;
     }
     run("/bin/systemctl", &["daemon-reload".into()])?;
     match fs::remove_file(&layout.record) {
@@ -571,9 +644,10 @@ mod tests {
         )
         .unwrap();
         let status = format!("Package: {PACKAGE}\nVersion: 1\nStatus: install ok installed\n");
-        assert!(check_previous(&status, &dir.0, &Layout::default())
-            .unwrap_err()
-            .contains("Legacy"));
+        let error = check_previous(&status, &dir.0, &Layout::default()).unwrap_err();
+        assert!(error.contains("opkg remove onekvm-extension-samba onekvm-samba-runtime"));
+        assert!(error.contains("removal scripts once"));
+        assert!(check_removal(&status, &dir.0, &Layout::default()).is_err());
     }
 
     fn gpg(home: &Path, args: &[&str]) -> bool {
@@ -597,11 +671,12 @@ mod tests {
         let digest = hash(&ipk).unwrap();
         let index = dir.0.join("Packages");
         let sig = dir.0.join("Packages.asc");
-        let key = dir.0.join("release.asc");
+        let release_key = dir.0.join("release-feed-public.asc");
+        let build_key = dir.0.join("feed-public.asc");
         let index_text = format!("Package: {PACKAGE}\nSHA256sum: {digest}\n");
         fs::write(&index, &index_text).unwrap();
-        let expected = BTreeSet::from([digest]);
-        for signer in ["release", "developer"] {
+        let packages = BTreeMap::from([(PACKAGE.into(), ("1".into(), ipk.clone()))]);
+        for signer in ["release", "build", "marketplace"] {
             let home = dir.0.join(signer);
             fs::create_dir(&home).unwrap();
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
@@ -620,18 +695,34 @@ mod tests {
                     "0"
                 ]
             ));
-            if signer == "release" {
-                assert!(gpg(
-                    &home,
-                    &["--armor", "--output", key.to_str().unwrap(), "--export"]
-                ));
-                fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
-                assert!(
-                    crate::feed_keys::signed_package_hashes(&dir.0, &[&key], &expected)
-                        .unwrap()
-                        .is_empty()
-                );
-            }
+            let public = match signer {
+                "release" => release_key.clone(),
+                "build" => build_key.clone(),
+                _ => dir.0.join("marketplace.asc"),
+            };
+            assert!(gpg(
+                &home,
+                &["--armor", "--output", public.to_str().unwrap(), "--export"]
+            ));
+            fs::set_permissions(&public, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let fingerprint = crate::feed_keys::validate(&fs::read_to_string(&release_key).unwrap())
+            .unwrap()
+            .fingerprint;
+        let keys = crate::feed_keys::PackageFeedKeys::fixture(&dir.0, &fingerprint);
+        let authorize = |privileged| {
+            crate::package_policy::authorize_downloads(
+                &packages,
+                &[],
+                "onekvm-extension-samba",
+                privileged,
+                &dir.0,
+                &keys,
+            )
+        };
+        assert!(authorize(true).is_err(), "unsigned indexes must fail");
+        for signer in ["release", "build", "marketplace"] {
+            let home = dir.0.join(signer);
             assert!(gpg(
                 &home,
                 &[
@@ -644,20 +735,30 @@ mod tests {
                     index.to_str().unwrap()
                 ]
             ));
-            let signed =
-                crate::feed_keys::signed_package_hashes(&dir.0, &[&key], &expected).unwrap();
             if signer == "release" {
-                assert_eq!(signed, expected);
-                inspect(&ipk).unwrap();
-                fs::write(&index, format!("{index_text}\nDescription: tampered\n")).unwrap();
-                assert!(
-                    crate::feed_keys::signed_package_hashes(&dir.0, &[&key], &expected)
-                        .unwrap()
-                        .is_empty()
-                );
+                let proof = authorize(true).unwrap().unwrap();
+                inspect_release(&ipk, &proof).unwrap();
+                fs::write(&index, format!("{index_text}\nDescription: changed\n")).unwrap();
+                assert!(authorize(true).is_err());
                 fs::write(&index, &index_text).unwrap();
             } else {
-                assert!(signed.is_empty());
+                assert!(
+                    authorize(true).is_err(),
+                    "{signer} must not authorize a privileged install"
+                );
+                assert_eq!(authorize(false).is_ok(), signer == "build");
+                let genuine = fs::read(&release_key).unwrap();
+                let untrusted = if signer == "build" {
+                    &build_key
+                } else {
+                    &dir.0.join("marketplace.asc")
+                };
+                fs::copy(untrusted, &release_key).unwrap();
+                assert!(
+                    authorize(true).is_err(),
+                    "the release path alone must not confer trust"
+                );
+                fs::write(&release_key, genuine).unwrap();
             }
             let _ = Command::new("gpgconf")
                 .arg("--homedir")
@@ -665,6 +766,61 @@ mod tests {
                 .args(["--kill", "all"])
                 .status();
         }
+    }
+
+    #[test]
+    fn drifted_runtime_is_removable_but_never_eligible_for_upgrade() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = Fixture::new("runtime-drift");
+        let layout = Layout {
+            payload: dir.0.join("payload"),
+            record: dir.0.join("record"),
+            state: dir.0.join("state"),
+            volatile: dir.0.join("volatile"),
+            units: dir.0.join("units"),
+        };
+        let runtime = inspect(&fixture(&dir.0, None, None)).unwrap();
+        sys::atomic_write(
+            &layout.record,
+            &serde_json::to_vec(&runtime).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let outside = dir.0.join("outside");
+        fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, &layout.payload).unwrap();
+        let status = format!(
+            "Package: {PACKAGE}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n"
+        );
+        assert!(check_previous(&status, &dir.0, &layout).is_err());
+        assert!(check_removal(&status, &dir.0, &layout)
+            .unwrap()
+            .unwrap()
+            .drift
+            .is_some());
+
+        let unit = layout.units.join(MANAGER);
+        sys::atomic_write(&unit, b"old generated unit", 0o644).unwrap();
+        let drop_in = layout.units.join(format!("{SMBD}.d/saved.conf"));
+        sys::atomic_write(&drop_in, b"old generated drop-in", 0o644).unwrap();
+        quarantine_units(&layout, |program, args| {
+            assert_eq!(program, "/bin/systemctl");
+            assert_eq!(args, ["daemon-reload"]);
+            assert_eq!(
+                fs::read_to_string(&unit).unwrap(),
+                "[Service]\nExecStart=/bin/false\n"
+            );
+            assert!(!drop_in.exists());
+            Ok(())
+        })
+        .unwrap();
+        clear_layout(&layout, |_, _| Ok(())).unwrap();
+        assert!(!layout.record.exists());
+        assert!(fs::symlink_metadata(&layout.payload).is_err());
+        assert!(!unit.exists());
+        assert_eq!(fs::read(outside).unwrap(), b"untouched");
     }
 
     #[test]

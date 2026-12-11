@@ -2,10 +2,10 @@
 //! The immutable image baseline is authoritative, including shared libraries. New
 //! optional runtimes remain installable; installed extensions remain updateable.
 
-use std::collections::BTreeSet;
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fs, os::unix::fs::symlink, path::{Path, PathBuf}};
 
-use crate::{control::parse_control, privileged_runtime};
+use crate::{control::parse_control, feed_keys::{PackageFeedKeys, ReleasePackages}, privileged_runtime};
 
 const OLED_DBUS_POLICY: &str = "onekvm-extension-nanokvm-oled-dbus";
 const BASELINE: &str = "/usr/share/onekvm/opkg-baseline/status";
@@ -137,11 +137,13 @@ pub(crate) fn reject_installed_scripts(info: &Path, package: &str) -> Result<(),
     Ok(())
 }
 
+pub(crate) type Payloads = BTreeMap<String, (String, PathBuf)>;
+
 fn checked_payloads(
-    files: Vec<std::path::PathBuf>,
+    files: Vec<PathBuf>,
     protected: &BTreeSet<String>,
-) -> Result<std::collections::BTreeMap<String, (String, std::path::PathBuf)>, String> {
-    let mut packages = std::collections::BTreeMap::<String, (String, std::path::PathBuf)>::new();
+) -> Result<Payloads, String> {
+    let mut packages = Payloads::new();
     for path in files {
         let fields = crate::ipk::read_package_control(&path)?;
         let name = &fields["Package"];
@@ -164,6 +166,57 @@ fn checked_payloads(
         return Err("no downloaded extension packages".into());
     }
     Ok(packages)
+}
+
+fn validate_downloaded_controls(
+    packages: &Payloads,
+    frontend: &str,
+    wants_runtime: bool,
+    info_dir: &Path,
+) -> Result<(), String> {
+    for (name, (_, path)) in packages {
+        if crate::paths::valid_package_name(name) {
+            reject_installed_scripts(info_dir, name)?;
+            if name != frontend {
+                crate::ipk::inspect_extension_control(path)?;
+            }
+        }
+        let fields = crate::ipk::read_package_control(path)?;
+        if privileged_runtime::is_candidate(&fields)
+            && (!wants_runtime || name != privileged_runtime::PACKAGE)
+        {
+            return Err(privileged_runtime::RELEASE_FEED_REQUIRED.into());
+        }
+        for field in ["Provides", "Replaces", "Conflicts", "Pre-Depends"] {
+            if fields.get(field).is_some_and(|value| value.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | '('))
+                .any(|name| name == privileged_runtime::PACKAGE))
+            {
+                return Err(format!("{name} cannot declare {field} for the privileged runtime"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_downloads(
+    packages: &Payloads,
+    local: &[PathBuf],
+    frontend: &str,
+    wants_runtime: bool,
+    lists: &Path,
+    keys: &PackageFeedKeys<'_>,
+) -> Result<Option<ReleasePackages>, String> {
+    let wanted = packages.iter()
+        .filter(|(name, (_, path))| wants_runtime || (*name != frontend && !local.contains(path)))
+        .map(|(_, (_, path))| privileged_runtime::hash(path))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if wants_runtime {
+        return keys.verify_release(lists, &wanted).map(Some);
+    }
+    if !wanted.is_empty() {
+        keys.verify_image(lists, &wanted)?;
+    }
+    Ok(None)
 }
 
 /// Freeze the downloaded transaction: validate every payload, then install with
@@ -200,53 +253,16 @@ pub fn offline_install_arguments(
     let mut runtime = None;
     let wants_runtime = info.manifest.privileged_runtime.is_some();
     let info_dir = Path::new(INFO);
-    for (name, (_, path)) in &packages {
-        if crate::paths::valid_package_name(name) {
-            reject_installed_scripts(info_dir, name)?;
-            if name != &info.name {
-                crate::ipk::inspect_extension_control(path)?;
-            }
-        }
-        let fields = crate::ipk::read_package_control(path)?;
-        if privileged_runtime::is_candidate(&fields)
-            && (!wants_runtime || name != privileged_runtime::PACKAGE)
-        {
-            return Err(privileged_runtime::RELEASE_FEED_REQUIRED.into());
-        }
-        for field in ["Provides", "Replaces", "Conflicts", "Pre-Depends"] {
-            if fields.get(field).is_some_and(|value| value.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | '('))
-                .any(|name| name == privileged_runtime::PACKAGE))
-            {
-                return Err(format!("{name} cannot declare {field} for the privileged runtime"));
-            }
-        }
-    }
-    let wanted = packages.iter()
-        .filter(|(name, (_, path))| wants_runtime || (*name != &info.name && !local.contains(path)))
-        .map(|(_, (_, path))| privileged_runtime::hash(path))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if !wanted.is_empty() {
-        let release = Path::new("/etc/opkg/gpg/release-feed-public.asc");
-        let keys = [release, Path::new("/etc/opkg/gpg/feed-public.asc")];
-        let signed = crate::feed_keys::signed_package_hashes(
-            Path::new(crate::paths::OPKG_LISTS),
-            if wants_runtime { &keys[..1] } else { &keys },
-            &wanted,
-        )?;
-        if signed != wanted {
-            return Err(if wants_runtime {
-                privileged_runtime::RELEASE_FEED_REQUIRED
-            } else {
-                "extension support packages must come from an image-trusted OneKVM package feed"
-            }.into());
-        }
-    }
-    if wants_runtime {
+    validate_downloaded_controls(&packages, &info.name, wants_runtime, info_dir)?;
+    if let Some(release) = authorize_downloads(
+        &packages, local, &info.name, wants_runtime, Path::new(crate::paths::OPKG_LISTS),
+        &PackageFeedKeys::default(),
+    )? {
         runtime = privileged_runtime::check_previous(
             status, info_dir, &privileged_runtime::Layout::default(),
         )?;
         if let Some((_, path)) = packages.get(privileged_runtime::PACKAGE) {
-            runtime = Some(privileged_runtime::inspect(path)?);
+            runtime = Some(privileged_runtime::inspect_release(path, &release)?);
         }
         if runtime.is_none() {
             return Err(format!("{} is missing from the release dependency transaction", privileged_runtime::PACKAGE));
@@ -356,16 +372,18 @@ mod tests {
         name: &str,
         version: &str,
     ) -> std::path::PathBuf {
+        fixture_with_control(root, file, name, version, "", Some("postinst"))
+    }
+
+    fn fixture_with_control(root: &Path, file: &str, name: &str, version: &str, extra: &str, script: Option<&str>) -> PathBuf {
         use std::io::Write;
-        let control = format!("Package: {name}\nVersion: {version}\nArchitecture: all\n");
+        let control = format!("Package: {name}\nVersion: {version}\nArchitecture: all\n{extra}");
         let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::default(),
         ));
-        for (name, content) in [
-            ("./control", control.as_bytes()),
-            ("./postinst", b"#!/bin/sh\n".as_slice()),
-        ] {
+        let entries = std::iter::once(("./control", control.as_bytes())).chain(script.map(|name| (name, b"fixture\n".as_slice())));
+        for (name, content) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
             header.set_mode(0o644);
@@ -396,6 +414,34 @@ mod tests {
             output.write_all(b"\n").unwrap();
         }
         path
+    }
+
+    #[test]
+    fn preinstall_checks_existing_hooks_downloaded_controls_and_runtime_substitution() {
+        let root = std::env::temp_dir().join(format!("onekvm-policy-preflight-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let frontend = "onekvm-extension-samba";
+        let dependency = "onekvm-extension-samba-support";
+        let check = |file| {
+            let payloads = checked_payloads(vec![file], &BTreeSet::new()).unwrap();
+            validate_downloaded_controls(&payloads, frontend, true, &root)
+        };
+        let good = fixture_with_control(&root, "good.ipk", dependency, "1", "", None);
+        check(good.clone()).unwrap();
+        for script in ["preinst", "postinst", "prerm", "postrm"] {
+            let installed = root.join(format!("{dependency}.{script}"));
+            fs::write(&installed, "fixture").unwrap();
+            assert!(check(good.clone()).unwrap_err().contains("has a maintenance script"));
+            fs::remove_file(installed).unwrap();
+            let incoming = fixture_with_control(&root, "incoming.ipk", dependency, "1", "", Some(script));
+            assert!(check(incoming).unwrap_err().contains("maintenance script"));
+        }
+        for field in ["Provides", "Replaces", "Conflicts", "Pre-Depends"] {
+            let extra = format!("{field}: ordinary, {} (>= 1)\n", privileged_runtime::PACKAGE);
+            let ipk = fixture_with_control(&root, "substitution.ipk", dependency, "1", &extra, None);
+            assert!(check(ipk).unwrap_err().contains(&format!("cannot declare {field}")));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

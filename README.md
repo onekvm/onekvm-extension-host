@@ -275,12 +275,23 @@ whose index is signed by the OneKVM release public key provisioned at
 `/etc/opkg/gpg/release-feed-public.asc`. Local IPK and IPKS uploads, development
 keys and custom marketplace keys cannot authorize privileged runtimes.
 
-The host verifies the runtime IPK and the downloaded transaction against the
-release-signed indexes, stages the scriptless package under its private prefix,
-and applies its fixed sysusers, tmpfiles and systemd service declarations.
+The host checks the release signature and package digests before accepting the
+transaction. It pins the release primary fingerprint independently of the build
+and marketplace keys. Release signing authorizes the contents of the systemd,
+sysusers and tmpfiles declarations. The host checks that the runtime contains
+only the allowed root-owned files at their fixed paths and modes, with no
+maintenance scripts, special mode bits or links. It matches sysusers and
+tmpfiles against the exact permitted group and directory declarations. For
+systemd it checks the two filenames and file digests. The release review covers
+unit directives such as ExecStart, User and CapabilityBoundingSet.
+
 Disabling Samba stops both units and releases gateway mounts. Removing it also
 deletes its manager payload, generated units and private Samba databases and
 credentials. Unix identities keep their IDs. Files in shared folders and
-independently installed system support packages are preserved. For an old
-scripted Samba runtime, boot a clean image or have an administrator remove
-the legacy runtime before installing the new release.
+independently installed system support packages are preserved. The host reports
+payload drift during removal and replaces its unit definitions with inert
+ones before stopping them.
+
+For a legacy scripted Samba runtime, run
+`opkg remove onekvm-extension-samba onekvm-samba-runtime` as root, then install
+Samba again. This manual removal runs the old package's removal scripts once.

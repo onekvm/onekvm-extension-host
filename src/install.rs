@@ -1126,9 +1126,9 @@ pub fn remove_package(name: &str) -> Result<(), String> {
     let id = package_name.trim_start_matches("onekvm-extension-");
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |state| {
+        remove_transaction(id, |state, drifted| {
             sys::opkg(&["remove", &package_name])?;
-            remove_privileged_runtime(id)?;
+            remove_privileged_runtime(id, drifted)?;
             crate::runtime_image::forget_authenticated(id)?;
             state.enabled = false;
             state.active_version.clear();
@@ -1147,12 +1147,12 @@ pub fn purge(id: &str) -> Result<(), String> {
     }
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |_| {
+        remove_transaction(id, |_, drifted| {
             let package_name = format!("onekvm-extension-{id}");
             if package_installed(&package_name) {
                 sys::opkg(&["remove", &package_name])?;
             }
-            remove_privileged_runtime(id)?;
+            remove_privileged_runtime(id, drifted)?;
             crate::runtime_image::forget_authenticated(id)?;
             for name in [
                 Path::new(paths::APPS_ROOT).join(id),
@@ -1174,9 +1174,14 @@ pub fn purge(id: &str) -> Result<(), String> {
     })
 }
 
-fn remove_privileged_runtime(id: &str) -> Result<(), String> {
+fn remove_privileged_runtime(id: &str, drifted: bool) -> Result<(), String> {
     let layout = privileged_runtime::Layout::default();
     if id == privileged_runtime::OWNER && layout.record.exists() {
+        if drifted {
+            // opkg follows parent directories when unlinking listed paths.
+            // Remove the owned tree first so symlink drift cannot redirect it.
+            privileged_runtime::remove_owned_path(&layout.payload)?;
+        }
         sys::opkg(&["remove", privileged_runtime::PACKAGE])?;
         privileged_runtime::clear(&layout)?;
     }
@@ -1185,27 +1190,33 @@ fn remove_privileged_runtime(id: &str) -> Result<(), String> {
 
 fn remove_transaction(
     id: &str,
-    remove: impl FnOnce(&mut crate::state::PluginState) -> Result<(), String>,
+    remove: impl FnOnce(&mut crate::state::PluginState, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     crate::package_policy::reject_installed_scripts(
         Path::new(crate::package_policy::INFO), &format!("onekvm-extension-{id}"),
     )?;
-    let privileged = if id == privileged_runtime::OWNER {
+    let layout = privileged_runtime::Layout::default();
+    let runtime = if id == privileged_runtime::OWNER {
         let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
-        privileged_runtime::check_previous(
-            &status, Path::new(crate::package_policy::INFO), &privileged_runtime::Layout::default(),
-        )?.is_some()
+        privileged_runtime::check_removal(&status, Path::new(crate::package_policy::INFO), &layout)?
     } else {
-        false
+        None
     };
-    let mut snapshot = crate::transaction::Snapshot::begin(id, privileged)?;
+    let mut snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some())?;
+    let drift = runtime.as_ref().and_then(|runtime| runtime.drift.as_deref());
     let result = (|| {
+        if let Some(error) = drift {
+            eprintln!("Removing Samba runtime with payload drift: {error}");
+        }
+        if runtime.is_some() {
+            privileged_runtime::quarantine_units(&layout, sys::run)?;
+        }
         stop_before_removal(id, &snapshot.state)?;
-        if privileged {
+        if runtime.is_some() {
             privileged_runtime::stop(id)?;
         }
         snapshot.capture()?;
-        remove(&mut read_state(id)?)
+        remove(&mut read_state(id)?, drift.is_some())
     })();
     match result {
         Ok(()) => snapshot.commit(),
