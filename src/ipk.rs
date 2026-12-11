@@ -45,6 +45,7 @@ const PLATFORM_DEPENDENCIES: &[&str] = &[
     "onekvm-ui",
     "onekvm-extension-host",
     crate::runtime_identity::PACKAGE_CAPABILITY,
+    crate::runtime_identity::IPC_PACKAGE_CAPABILITY,
     crate::storage::PACKAGE_CAPABILITY,
     crate::storage_client::PACKAGE_CAPABILITY,
     crate::manifest::GRACEFUL_STOP_PACKAGE,
@@ -934,7 +935,12 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_archive_path, parse_package_dependencies, validate_package_dependencies};
+    use super::{
+        clean_archive_path, inspect_ipk, parse_package_dependencies, validate_package_dependencies,
+    };
+    use flate2::{Compression, write::GzEncoder};
+    use std::{collections::BTreeSet, fs, io::Write};
+    use tar::{Builder, Header};
 
     #[test]
     fn rejects_escaping_archive_paths() {
@@ -951,6 +957,64 @@ mod tests {
         assert!(validate_package_dependencies(&deps, None).is_err());
         let deps = parse_package_dependencies("onekvm-core, musl").unwrap();
         validate_package_dependencies(&deps, None).unwrap();
+    }
+
+    #[test]
+    fn inspects_dedicated_extension_ipk_with_host_virtual_dependencies() {
+        fn archive(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+            let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            for (path, bytes, mode) in entries {
+                let mut header = Header::new_gnu();
+                header.set_mode(*mode);
+                header.set_size(bytes.len() as u64);
+                header.set_cksum();
+                tar.append_data(&mut header, path, *bytes).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        }
+
+        let manifest = serde_json::json!({
+            "manifest_version": 1, "id": "probe", "version": "1.0", "api_version": 2,
+            "architecture": crate::manifest::runtime_architecture(), "kind": "service",
+            "entrypoint": "bin/probe", "runtime_identity": "dedicated",
+            "i18n": {"default": {"name": "Probe", "description": "Probe"}}
+        }).to_string();
+        let data = archive(&[
+            ("data/onekvm/apps/probe/1.0/manifest.json", manifest.as_bytes(), 0o644),
+            ("data/onekvm/apps/probe/1.0/bin/probe", b"#!/bin/sh\n", 0o755),
+        ]);
+        let architectures = BTreeSet::from(["all".to_owned()]);
+        let path = std::env::temp_dir()
+            .join(format!("onekvm-dedicated-ipk-{}.ipk", std::process::id()));
+        let inspect = |dependencies: &str| {
+            let control = format!("Package: onekvm-extension-probe\nVersion: 1.0-r0\nArchitecture: all\nDepends: {dependencies}\n");
+            let control = archive(&[("control", control.as_bytes(), 0o644)]);
+            let mut ipk = b"!<arch>\n".to_vec();
+            for (name, bytes) in [
+                ("debian-binary", b"2.0\n".as_slice()),
+                ("control.tar.gz", &control),
+                ("data.tar.gz", &data),
+            ] {
+                write!(
+                    ipk, "{name:<16}{:12}{:6}{:6}{:8}{:<10}`\n", "", "", "", "", bytes.len()
+                ).unwrap();
+                ipk.extend_from_slice(bytes);
+                if bytes.len() % 2 != 0 {
+                    ipk.push(b'\n');
+                }
+            }
+            fs::write(&path, ipk).unwrap();
+            let result = inspect_ipk(
+                path.to_str().unwrap(), "onekvm-extension-probe", &architectures, None,
+            );
+            fs::remove_file(&path).unwrap();
+            result
+        };
+
+        inspect("onekvm-extension-dedicated-account").unwrap();
+        inspect("onekvm-extension-dedicated-account, onekvm-extension-dedicated-ipc").unwrap();
+        let error = inspect("onekvm-extension-dedicated-ipc").unwrap_err();
+        assert!(error.contains("requires the onekvm-extension-dedicated-account dependency"), "{error}");
     }
 
     #[test]
