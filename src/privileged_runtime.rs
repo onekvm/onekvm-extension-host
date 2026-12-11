@@ -347,7 +347,7 @@ fn inspect(path: &Path) -> Result<Runtime, String> {
 fn check_rules(data: &[u8], expected: &[&str]) -> Result<(), String> {
     let text = std::str::from_utf8(data).map_err(|err| err.to_string())?;
     if !text
-        .lines()
+        .split('\n')
         .filter(|line| !line.is_empty())
         .eq(expected.iter().copied())
     {
@@ -424,7 +424,7 @@ pub fn hash(path: &Path) -> Result<String, String> {
 
 pub fn apply(runtime: &Runtime) -> Result<(), String> {
     let layout = Layout::default();
-    apply_layout(&layout, runtime, sys::run)?;
+    apply_layout(&layout, runtime, sys::run, verify_samba_group)?;
     let bytes = serde_json::to_vec(runtime).map_err(|err| err.to_string())?;
     sys::atomic_write(&layout.record, &bytes, 0o600)
 }
@@ -433,6 +433,7 @@ fn apply_layout(
     layout: &Layout,
     runtime: &Runtime,
     run: impl Fn(&str, &[String]) -> Result<(), String>,
+    verify_group: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     verify_files(layout, runtime)?;
     // The only accepted sysusers declaration is `g onekvm-samba -`.
@@ -441,6 +442,7 @@ fn apply_layout(
         "/usr/sbin/groupadd",
         &["--system".into(), "--force".into(), "onekvm-samba".into()],
     )?;
+    verify_group()?;
     run(
         "/usr/bin/systemd-tmpfiles",
         &[
@@ -464,6 +466,38 @@ fn apply_layout(
     run("/bin/systemctl", &["daemon-reload".into()])
 }
 
+fn verify_samba_group() -> Result<(), String> {
+    let read = |path| fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"));
+    validate_samba_group(&read("/etc/group")?, &read("/etc/login.defs")?)
+}
+
+fn validate_samba_group(groups: &str, login_defs: &str) -> Result<(), String> {
+    let limit = |key, default| {
+        login_defs.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != key {
+                return None;
+            }
+            fields.next()?.parse::<u32>().ok()
+        }).last().unwrap_or(default)
+    };
+    let min = limit("SYS_GID_MIN", 101).max(1);
+    let max = limit("SYS_GID_MAX", limit("GID_MIN", 1000).saturating_sub(1));
+    let entries = groups.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let gid = fields.nth(1)?.parse::<u32>().ok()?;
+        Some((name, gid))
+    });
+    let gid = entries.clone().find_map(|(name, gid)| (name == "onekvm-samba").then_some(gid));
+    if gid.is_some_and(|gid| (min..=max).contains(&gid)
+        && entries.filter(|(name, other)| *name == "onekvm-samba" || *other == gid).count() == 1) {
+        Ok(())
+    } else {
+        Err(format!("onekvm-samba must be a unique system group with a GID in {min}..={max}"))
+    }
+}
+
 fn is_mask(path: &Path) -> bool {
     fs::read_link(path).is_ok_and(|target| target == Path::new("/dev/null"))
 }
@@ -476,7 +510,7 @@ pub fn start(manifest: &Manifest) -> Result<(), String> {
     let runtime = read_record(&layout)?;
     // /run is empty after reboot. Recreate the declarations and units before
     // starting the manager, which in turn starts smbd when a share is enabled.
-    apply_layout(&layout, &runtime, sys::run)?;
+    apply_layout(&layout, &runtime, sys::run, verify_samba_group)?;
     crate::sandbox::unit_action("start", MANAGER)
 }
 
@@ -598,6 +632,11 @@ mod tests {
     }
 
     fn fixture(dir: &Path, control_extra: Option<&str>, invalid: Option<(&str, u32)>) -> PathBuf {
+        fixture_with_rules(dir, control_extra, invalid, None)
+    }
+
+    fn fixture_with_rules(dir: &Path, control_extra: Option<&str>, invalid: Option<(&str, u32)>,
+        rules: Option<(&str, &str)>) -> PathBuf {
         let control =
             format!("Package: {PACKAGE}\nVersion: 1\nArchitecture: all\n{TYPE_FIELD}: {OWNER}\n");
         let mut controls = vec![("control".into(), control.into_bytes(), 0o644)];
@@ -606,7 +645,13 @@ mod tests {
         }
         let mut files: Vec<_> = FILES
             .iter()
-            .map(|(path, mode)| (format!("{PREFIX}/{path}"), data(path), *mode))
+            .map(|(path, mode)| {
+                let contents = match rules {
+                    Some((name, text)) if name == *path => text.as_bytes().to_vec(),
+                    _ => data(path),
+                };
+                (format!("{PREFIX}/{path}"), contents, *mode)
+            })
             .collect();
         if let Some((name, mode)) = invalid {
             files.push((name.into(), b"unexpected\n".to_vec(), mode));
@@ -658,6 +703,32 @@ mod tests {
             assert!(inspect(&fixture(&dir.0, None, Some((path, mode))))
                 .unwrap_err()
                 .contains(message));
+        }
+    }
+
+    #[test]
+    fn rejects_sysusers_and_tmpfiles_content_outside_fixed_declarations() {
+        let dir = Fixture::new("runtime-rules");
+        for (path, text) in [
+            (SYSUSERS, "u root 0\n"),
+            (SYSUSERS, "g onekvm-samba -\n# comment\n"),
+            (SYSUSERS, "g onekvm-samba -\r\n"),
+            (TMPFILES, "w /etc/shadow - - - - changed\n"),
+            (TMPFILES, "# comment\n"),
+            (TMPFILES, &TMPFILES_RULES.join("\r\n")),
+        ] {
+            let ipk = fixture_with_rules(&dir.0, None, None, Some((path, text)));
+            assert!(inspect(&ipk).unwrap_err().contains("fixed group and directories"), "{path}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn an_existing_samba_group_must_have_an_unshared_system_gid() {
+        let options = "SYS_GID_MIN 200\nSYS_GID_MAX 699\n";
+        assert!(validate_samba_group("root:x:0:\nonekvm-samba:x:691:\n", options).is_ok());
+        for groups in ["onekvm-samba:x:0:\n", "onekvm-samba:x:1000:\n", "onekvm-samba:x:199:\n",
+            "onekvm-samba:x:691:\nother:x:691:\n", "root:x:0:\n"] {
+            assert!(validate_samba_group(groups, options).is_err(), "{groups:?}");
         }
     }
 
@@ -736,6 +807,17 @@ mod tests {
             .unwrap()
             .fingerprint;
         let keys = crate::feed_keys::PackageFeedKeys::fixture(&dir.0, &fingerprint);
+        let trust = crate::package_policy::InstallTrust {
+            info: &dir.0, lists: &dir.0, keys,
+            runtime: Layout { payload: dir.0.join("payload"), record: dir.0.join("record"),
+                state: dir.0.join("state"), volatile: dir.0.join("run"), units: dir.0.join("units") },
+        };
+        let info = crate::ipk::PackageInfo {
+            name: "onekvm-extension-samba".into(), version: "1".into(), architecture: "all".into(),
+            dependencies: Vec::new(), manifest: Manifest { privileged_runtime: Some(PACKAGE.into()), ..Default::default() },
+            payload_bytes: 0, preview_icon_data_url: String::new(),
+        };
+        let preflight = || crate::package_policy::verify_install_payloads(&packages, &[], &info, "", &trust);
         let authorize = |privileged| {
             crate::package_policy::authorize_downloads(
                 &packages,
@@ -743,7 +825,7 @@ mod tests {
                 "onekvm-extension-samba",
                 privileged,
                 &dir.0,
-                &keys,
+                &trust.keys,
             )
         };
         assert!(authorize(true).is_err(), "unsigned indexes must fail");
@@ -762,8 +844,11 @@ mod tests {
                 ]
             ));
             if signer == "release" {
-                let proof = authorize(true).unwrap().unwrap();
-                inspect_release(&ipk, &proof).unwrap();
+                assert_eq!(preflight().unwrap().unwrap(), inspect(&ipk).unwrap());
+                let legacy = dir.0.join(format!("{PACKAGE}.prerm"));
+                fs::write(&legacy, "fixture").unwrap();
+                assert!(preflight().unwrap_err().contains("Legacy Samba runtime"));
+                fs::remove_file(legacy).unwrap();
                 fs::write(&index, format!("{index_text}\nDescription: changed\n")).unwrap();
                 assert!(authorize(true).is_err());
                 fs::write(&index, &index_text).unwrap();
@@ -882,12 +967,14 @@ mod tests {
                 std::os::unix::fs::symlink("/dev/null", &manager).unwrap();
             }
             let commands = std::cell::RefCell::new(Vec::new());
+            let group_verified = std::cell::Cell::new(false);
             let result = apply_layout(&layout, &runtime, |command, arguments| {
                 commands.borrow_mut().push(command.to_owned());
                 if command.ends_with("groupadd") {
                     assert_eq!(arguments, ["--system", "--force", "onekvm-samba"]);
                 }
                 if command.ends_with("-tmpfiles") {
+                    assert!(group_verified.get());
                     fs::create_dir(&layout.state).unwrap();
                     fs::create_dir(&layout.volatile).unwrap();
                     fs::write(layout.state.join("created"), "partial data").unwrap();
@@ -896,6 +983,9 @@ mod tests {
                     return Err("injected daemon-reload failure".into());
                 }
                 Ok(())
+            }, || {
+                group_verified.set(true);
+                validate_samba_group("onekvm-samba:x:691:\n", "")
             });
             assert_eq!(*commands.borrow(), ["/usr/sbin/groupadd", "/usr/bin/systemd-tmpfiles", "/bin/systemctl"]);
             assert_eq!(result.is_err(), failed, "{result:?}");
@@ -904,6 +994,10 @@ mod tests {
             assert!(layout.units.join(SMBD).exists());
             if !failed {
                 fs::write(&layout.record, serde_json::to_vec(&runtime).unwrap()).unwrap();
+            }
+            if masked {
+                quarantine_units(&layout, |_, _| Ok(())).unwrap();
+                assert!(is_mask(&manager));
             }
             clear_layout(&layout, |_, _| Ok(())).unwrap();
             if masked {

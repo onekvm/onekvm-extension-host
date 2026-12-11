@@ -1129,6 +1129,9 @@ fn stop_before_removal(id: &str, state: &crate::state::PluginState, installed: b
 }
 
 pub fn remove_package(name: &str) -> Result<(), String> {
+    if name == privileged_runtime::PACKAGE {
+        return Err("Remove the Samba frontend with `onekvm-extension remove samba` to remove its privileged runtime".into());
+    }
     if crate::system_plugin::load_system_plugins()?.contains_key(name) {
         return Err("native plugin packages are managed by the system image".into());
     }
@@ -1419,6 +1422,8 @@ mod tests {
         let error = super::install_package(crate::privileged_runtime::PACKAGE).unwrap_err();
         assert!(error.contains("Install the Samba frontend from the OneKVM release-signed feed"));
         assert_eq!(super::resolve_extension_package("samba").unwrap(), "onekvm-extension-samba");
+        let error = super::remove_package(crate::privileged_runtime::PACKAGE).unwrap_err();
+        assert!(error.contains("onekvm-extension remove samba"));
     }
 
     #[test]

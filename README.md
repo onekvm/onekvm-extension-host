@@ -229,6 +229,10 @@ Download prechecks use a disposable copy of the installed package inventory
 with the same feeds. Finish configuring system packages and repair any pending
 opkg records before installing extensions.
 
+Rollback removes newly installed support packages that no installed package
+still requires. A support package already installed before the transaction
+keeps any upgrade opkg applied during the failed installation.
+
 ## Native browser views
 
 Settings pages and toolbox items accept `renderer: "web-component"` for native

@@ -315,6 +315,30 @@ impl Snapshot {
         crate::install::remove_extension_tree(&self.directory()).map_err(|e| e.to_string())
     }
     pub fn rollback(&self, restart: bool) -> Result<(), String> {
+        self.rollback_with(
+            || self.stop_for_rollback(),
+            || self.restore_payload(),
+            remove_opkg_dependencies,
+            || self.restore_state(restart),
+        )
+    }
+
+    fn rollback_with(
+        &self,
+        quiesce: impl FnOnce() -> Result<(), String>,
+        restore_payload: impl FnOnce() -> Result<(), String>,
+        remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
+        restore_state: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        quiesce()?;
+        if self.prepared {
+            restore_payload()?;
+            self.remove_new_dependencies_with(remove)?;
+        }
+        restore_state()
+    }
+
+    fn stop_for_rollback(&self) -> Result<(), String> {
         // A timed-out D-Bus call may still own archive I/O in the host. Wait
         // before touching data or restarting the old process; commit also
         // locks before cleanup, so a late capture cannot recreate its journal.
@@ -326,10 +350,10 @@ impl Snapshot {
         if self.privileged {
             privileged_runtime::stop(&self.id)?;
         }
-        if self.prepared {
-            self.restore_payload()?;
-            self.remove_new_dependencies()?;
-        }
+        Ok(())
+    }
+
+    fn restore_state(&self, restart: bool) -> Result<(), String> {
         let current = match state::read_state(&self.id) {
             Ok(state) => state,
             Err(_) => {
@@ -356,20 +380,6 @@ impl Snapshot {
         }
         crate::contributions::changed()?;
         self.commit()
-    }
-
-    fn remove_new_dependencies(&self) -> Result<(), String> {
-        self.remove_new_dependencies_with(|directory, packages| {
-            let config = directory.join("rollback-opkg.conf");
-            let lists = directory.join("empty-lists");
-            fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
-            crate::package_policy::offline_config(&config, &lists, directory)?;
-            crate::install::log_install_message(&format!("Removing {} newly installed dependencies", packages.len()));
-            let config = config.to_str().ok_or("invalid rollback configuration path")?;
-            let mut arguments = vec!["--conf", config, "--no-install-recommends", "remove"];
-            arguments.extend(packages.iter().map(String::as_str));
-            sys::opkg(&arguments)
-        })
     }
 
     fn remove_new_dependencies_with(&self, remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>) -> Result<(), String> {
@@ -576,6 +586,18 @@ impl Snapshot {
     }
 }
 
+fn remove_opkg_dependencies(directory: &Path, packages: &BTreeSet<String>) -> Result<(), String> {
+    let config = directory.join("rollback-opkg.conf");
+    let lists = directory.join("empty-lists");
+    fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
+    crate::package_policy::offline_config(&config, &lists, directory)?;
+    crate::install::log_install_message(&format!("Removing {} newly installed dependencies", packages.len()));
+    let config = config.to_str().ok_or("invalid rollback configuration path")?;
+    let mut arguments = vec!["--conf", config, "--no-install-recommends", "remove"];
+    arguments.extend(packages.iter().map(String::as_str));
+    sys::opkg(&arguments)
+}
+
 pub fn pending(id: &str) -> bool {
     let root = Path::new(ROOT).join(id);
     root.exists() && !root.join("committed").exists()
@@ -715,16 +737,26 @@ mod tests {
         let original = format!("{}{}", row("z-base"), row("a-base"));
         fs::write(&layout.status, &original).unwrap();
         let candidates = ["z-base", "new-dep", privileged_runtime::PACKAGE].map(str::to_owned).into();
-        let snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false, candidates).unwrap();
+        let mut snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false, candidates).unwrap();
+        snapshot.prepared = true;
+        snapshot.save().unwrap();
         let mut recovered: Snapshot = serde_json::from_slice(&fs::read(snapshot.directory().join("journal.json")).unwrap()).unwrap();
         recovered.layout = layout.clone();
         fs::write(&layout.status, format!("{original}{}", row("new-dep"))).unwrap();
         assert!(recovered.remove_new_dependencies_with(|_, _| Ok(())).unwrap_err().contains("could not be removed"));
-        recovered.remove_new_dependencies_with(|_, packages| {
-            assert_eq!(packages, &BTreeSet::from(["new-dep".into()]));
-            fs::write(&layout.status, format!("{}{}", row("a-base"), row("z-base"))).unwrap();
-            Ok(())
-        }).unwrap();
+        let frontend = "onekvm-extension-samba";
+        fs::write(&layout.status, format!("{original}{}{}", row(frontend), row("new-dep"))).unwrap();
+        recovered.rollback_with(
+            || Ok(()),
+            || recovered.restore_status(&fs::read_to_string(&layout.status).unwrap(), &BTreeSet::from([frontend.into()])),
+            |_, packages| {
+                assert!(!fs::read_to_string(&layout.status).unwrap().contains(frontend));
+                assert_eq!(packages, &BTreeSet::from(["new-dep".into()]));
+                fs::write(&layout.status, format!("{}{}", row("a-base"), row("z-base"))).unwrap();
+                Ok(())
+            },
+            || Ok(()),
+        ).unwrap();
         assert_eq!(fs::read_to_string(&layout.status).unwrap(), original);
         recovered.remove_new_dependencies_with(|_, _| panic!("package was already removed")).unwrap();
         fs::remove_dir_all(root).unwrap();

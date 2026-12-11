@@ -219,6 +219,11 @@ fn validate_downloaded_controls(
     Ok(())
 }
 
+pub(crate) enum DownloadAuthorization {
+    Ordinary,
+    Release(ReleasePackages),
+}
+
 pub(crate) fn authorize_downloads(
     packages: &Payloads,
     local: &[PathBuf],
@@ -226,18 +231,18 @@ pub(crate) fn authorize_downloads(
     wants_runtime: bool,
     lists: &Path,
     keys: &PackageFeedKeys<'_>,
-) -> Result<Option<ReleasePackages>, String> {
+) -> Result<DownloadAuthorization, String> {
     let wanted = packages.iter()
         .filter(|(name, (_, path))| wants_runtime || (*name != frontend && !local.contains(path)))
         .map(|(_, (_, path))| privileged_runtime::hash(path))
         .collect::<Result<BTreeSet<_>, _>>()?;
     if wants_runtime {
-        return keys.verify_release(lists, &wanted).map(Some);
+        return keys.verify_release(lists, &wanted).map(DownloadAuthorization::Release);
     }
     if !wanted.is_empty() {
         keys.verify_image(lists, &wanted)?;
     }
-    Ok(None)
+    Ok(DownloadAuthorization::Ordinary)
 }
 
 /// Freeze the downloaded transaction: validate every payload, then install with
@@ -283,24 +288,12 @@ pub fn offline_install_arguments(
         }
     }
     let packages = checked_payloads(files, &image_packages()?)?;
-    let mut runtime = None;
-    let wants_runtime = info.manifest.privileged_runtime.is_some();
-    let info_dir = Path::new(INFO);
-    validate_downloaded_controls(&packages, &info.name, wants_runtime, info_dir)?;
-    if let Some(release) = authorize_downloads(
-        &packages, local, &info.name, wants_runtime, Path::new(crate::paths::OPKG_LISTS),
-        &PackageFeedKeys::default(),
-    )? {
-        runtime = privileged_runtime::check_previous(
-            status, info_dir, &privileged_runtime::Layout::default(),
-        )?;
-        if let Some((_, path)) = packages.get(privileged_runtime::PACKAGE) {
-            runtime = Some(privileged_runtime::inspect_release(path, &release)?);
-        }
-        if runtime.is_none() {
-            return Err(format!("{} is missing from the release dependency transaction", privileged_runtime::PACKAGE));
-        }
-    }
+    let runtime = verify_install_payloads(&packages, local, info, status, &InstallTrust {
+        info: Path::new(INFO),
+        lists: Path::new(crate::paths::OPKG_LISTS),
+        keys: PackageFeedKeys::default(),
+        runtime: privileged_runtime::Layout::default(),
+    })?;
     let empty = tmp.join("empty-lists");
     fs::create_dir_all(&empty).map_err(|error| error.to_string())?;
     let config = tmp.join("offline.conf");
@@ -319,6 +312,40 @@ pub fn offline_install_arguments(
         "Verified optional dependencies; system-image packages are protected",
     );
     Ok(InstallPlan { arguments, runtime, packages: packages.into_keys().collect() })
+}
+
+pub(crate) struct InstallTrust<'a> {
+    pub info: &'a Path,
+    pub lists: &'a Path,
+    pub keys: PackageFeedKeys<'a>,
+    pub runtime: privileged_runtime::Layout,
+}
+
+pub(crate) fn verify_install_payloads(
+    packages: &Payloads,
+    local: &[PathBuf],
+    info: &crate::ipk::PackageInfo,
+    status: &str,
+    trust: &InstallTrust<'_>,
+) -> Result<Option<privileged_runtime::Runtime>, String> {
+    let wants_runtime = info.manifest.privileged_runtime.is_some();
+    validate_downloaded_controls(packages, &info.name, wants_runtime, trust.info)?;
+    let authorization = authorize_downloads(
+        packages, local, &info.name, wants_runtime, trust.lists, &trust.keys,
+    )?;
+    match (wants_runtime, authorization) {
+        (false, DownloadAuthorization::Ordinary) => Ok(None),
+        (true, DownloadAuthorization::Release(release)) => {
+            let previous = privileged_runtime::check_previous(status, trust.info, &trust.runtime)?;
+            match packages.get(privileged_runtime::PACKAGE) {
+                Some((_, path)) => privileged_runtime::inspect_release(path, &release).map(Some),
+                None => previous.map(Some).ok_or_else(|| {
+                    format!("{} is missing from the release dependency transaction", privileged_runtime::PACKAGE)
+                }),
+            }
+        }
+        _ => Err(privileged_runtime::RELEASE_FEED_REQUIRED.into()),
+    }
 }
 
 #[cfg(test)]
@@ -447,9 +474,19 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let frontend = "onekvm-extension-samba";
         let dependency = "onekvm-extension-samba-support";
+        let info = crate::ipk::PackageInfo {
+            name: frontend.into(), version: "1".into(), architecture: "all".into(),
+            dependencies: Vec::new(), manifest: crate::manifest::Manifest::default(),
+            payload_bytes: 0, preview_icon_data_url: String::new(),
+        };
+        let trust = InstallTrust {
+            info: &root, lists: &root, keys: PackageFeedKeys::default(),
+            runtime: privileged_runtime::Layout::default(),
+        };
         let check = |file| {
-            let payloads = checked_payloads(vec![file], &BTreeSet::new()).unwrap();
-            validate_downloaded_controls(&payloads, frontend, true, &root)
+            let files = [file];
+            let payloads = checked_payloads(files.to_vec(), &BTreeSet::new()).unwrap();
+            verify_install_payloads(&payloads, &files, &info, "", &trust)
         };
         let good = fixture_with_control(&root, "good.ipk", dependency, "1", "", None);
         check(good.clone()).unwrap();
