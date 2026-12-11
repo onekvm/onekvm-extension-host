@@ -385,21 +385,13 @@ fn update_sources(
                 // Recheck the selected URL against the image's distribution trust policy.
                 let selected = load_feed_policy(paths::TRUSTED_FEEDS)
                     .map_err(|err| FetchError::new(Failure::Rejected, err))?;
-                update_source_lists(&base, &path, log)?;
-                relax_opkg_list_permissions();
-                if !selected.keys.is_empty() {
-                    record_index_refresh(Path::new(paths::OPKG_LISTS), &selected.package_lists)
-                        .map_err(|err| FetchError::new(Failure::Failed, err))?;
-                }
+                update_source_lists(&base, &path, !selected.keys.is_empty(), log)?;
                 validate_source_lists(&selected, &path).map_err(|err| {
                     FetchError::new(Failure::Rejected, format!("reject package feed: {err}"))
                 })
             })
         } else {
-            update_source_lists(&base, &path, log).map(|()| {
-                relax_opkg_list_permissions();
-                String::new()
-            })
+            update_source_lists(&base, &path, !policy.keys.is_empty(), log).map(|()| String::new())
         };
         let update = match outcome {
             Ok(server) => SourceUpdate {
@@ -488,6 +480,7 @@ fn opkg_base_config_at(directory: &Path) -> Result<String, String> {
 fn update_source_lists(
     base: &str,
     source: &Path,
+    record_refresh: bool,
     log: Option<&crate::catalog_load::CommandLog>,
 ) -> Result<(), FetchError> {
     let failed = |detail: String| FetchError::new(Failure::Failed, detail);
@@ -504,7 +497,12 @@ fn update_source_lists(
     sys::atomic_write(&config, format!("{base}\n{text}").as_bytes(), 0o600).map_err(failed)?;
     let result = sys::opkg_update_with(&config, log);
     let _ = fs::remove_file(&config);
-    result.map_err(|error| crate::feed_mirrors::update_failure(&error))
+    result.map_err(|error| crate::feed_mirrors::update_failure(&error))?;
+    relax_opkg_list_permissions();
+    if record_refresh {
+        record_index_refresh(Path::new(paths::OPKG_LISTS), source).map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// The distribution lists exist and its signed metadata is still valid.
@@ -578,14 +576,17 @@ fn validate_policy_freshness(policy: &FeedPolicy) -> Result<(), String> {
     Ok(())
 }
 
-fn record_index_refresh(lists_root: &Path, package_lists: &[String]) -> Result<(), String> {
+fn record_index_refresh(lists_root: &Path, source: &Path) -> Result<(), String> {
     // opkg preserves the server's Last-Modified time. The local freshness
     // window starts when opkg successfully downloads and verifies the index.
     let refreshed_at = SystemTime::now();
-    for name in package_lists {
-        fs::File::open(lists_root.join(name))
+    for feed in read_configured_urls(source, true)? {
+        if feed.name == "onekvm-metadata" {
+            continue;
+        }
+        fs::File::open(lists_root.join(&feed.name))
             .and_then(|file| file.set_modified(refreshed_at))
-            .map_err(|err| format!("record refresh of feed index {name}: {err}"))?;
+            .map_err(|err| format!("record refresh of feed index {}: {err}", feed.name))?;
     }
     Ok(())
 }
@@ -1237,14 +1238,28 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn verified_refresh_records_local_time_without_changing_index_bytes() {
+    fn verified_refresh_records_local_time_only_for_the_source_just_updated() {
         let root = unique_temp_dir();
         let index = root.join("catalog");
+        let custom_index = root.join("custom");
+        let builtin = root.join("onekvm-feed.conf");
+        let custom = root.join("onekvm-ext-demo.conf");
+        fs::write(&builtin, "src catalog https://official.invalid/feed\n").unwrap();
+        fs::write(&custom, "src custom https://external.invalid/feed\n").unwrap();
         fs::write(&index, b"signed index").unwrap();
         fs::File::open(&index).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        record_index_refresh(&root, &["catalog".into()]).unwrap();
+        record_index_refresh(&root, &builtin).unwrap();
+        assert!(!custom_index.exists());
+        assert!(record_index_refresh(&root, &custom).unwrap_err().contains("feed index custom"));
         assert!(fs::metadata(&index).unwrap().modified().unwrap().elapsed().unwrap().as_secs() < 900);
         assert_eq!(fs::read(&index).unwrap(), b"signed index");
+        fs::File::open(&index).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        fs::write(&custom_index, b"signed custom index").unwrap();
+        fs::File::open(&custom_index).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        record_index_refresh(&root, &custom).unwrap();
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), UNIX_EPOCH);
+        assert!(fs::metadata(&custom_index).unwrap().modified().unwrap().elapsed().unwrap().as_secs() < 900);
+        assert_eq!(fs::read(&custom_index).unwrap(), b"signed custom index");
         fs::remove_dir_all(root).unwrap();
     }
 
