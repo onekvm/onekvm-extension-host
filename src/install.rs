@@ -590,7 +590,7 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
     set_progress("prepare", None, 0, size_bytes, "Refreshing package lists");
     crate::feed::refresh_if_stale()?;
     sys::with_lock(|| {
-        crate::transaction::recover_for_install()?;
+        crate::transaction::recover_for_install(&crate::transaction::Layout::default())?;
         let opkg_status = crate::package_policy::read_install_status(Path::new(crate::package_policy::STATUS))?;
         fs::create_dir_all(paths::OPKG_CACHE).map_err(|e| e.to_string())?;
         if size_bytes > paths::MAX_LOCAL_IPK {
@@ -924,7 +924,7 @@ pub fn install_local_path(filename: &str, enable_after_install: Option<bool>) ->
 fn install_upload_unlocked(filename: &str, enable_after_install: Option<bool>) -> Result<(), String> {
     let value = inspect_local_upload(filename)?;
     crate::package_policy::validate_local_packages(value.packages.keys().map(String::as_str))?;
-    crate::transaction::recover_for_install()?;
+    crate::transaction::recover_for_install(&crate::transaction::Layout::default())?;
     lifecycle::migrate_legacy_layout()
         .map_err(|err| format!("migrate extension configuration: {err}"))?;
     install_validated_unlocked(&value.info, &value.paths, enable_after_install)
@@ -1367,6 +1367,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(status).unwrap(), base);
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
         assert_eq!(json["packages"], serde_json::json!({}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_and_remove_failures_roll_back_instead_of_committing() {
+        use crate::transaction::{Operation, Snapshot};
+
+        let root = std::env::temp_dir().join(format!("onekvm-install-rollback-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = root.join("status");
+        let marker = root.join("rolled-back");
+        let rollback = |snapshot: &Snapshot| {
+            std::fs::write(snapshot.rollback_fixture_root().join("rolled-back"), "restored")
+                .map_err(|err| err.to_string())
+        };
+
+        std::fs::write(&status, "").unwrap();
+        let install = Snapshot::test_fixture(&root, "install", Operation::Install(Default::default()), |_, _| {
+            panic!("failed install must not collect support")
+        }).with_test_rollback(rollback);
+        let prep = super::UpgradePrep { snapshot: install, enabled_after_install: false, state: Default::default() };
+        let error = super::commit_installed_package(prep, || Ok(()), |_| Err("activation failed".into())).unwrap_err();
+        assert_eq!(error, "activation failed; previous extension restored");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "restored");
+        assert!(!root.join("transactions/install").exists());
+
+        std::fs::remove_file(&marker).unwrap();
+        let remove = Snapshot::test_fixture(&root, "remove", Operation::Remove, |_, _| {
+            panic!("failed removal must not collect support")
+        }).with_test_rollback(rollback);
+        let error = super::remove_transaction(remove, |_| Err("uninstall failed".into())).unwrap_err();
+        assert_eq!(error, "uninstall failed; previous extension restored");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "restored");
+        assert!(!root.join("transactions/remove").exists());
+        assert!(!root.join("onekvm-extension-support/managed-v1").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -53,7 +53,12 @@ fn main() {
     } else if rest.first().map(String::as_str) == Some("job-run") {
         job::run(&argv0, &rest[1..])
     } else if rest.is_empty() && is_host_binary(&argv0) {
-        run_host()
+        run_host(
+            transaction::Layout::default(),
+            repair_host_permissions,
+            |recover| sys::try_with_startup_write_lock(recover),
+            serve_host,
+        )
     } else {
         cli::run(&argv0, &rest)
     };
@@ -74,21 +79,45 @@ fn is_host_binary(argv0: &str) -> bool {
         .is_some_and(|name| name == "onekvm-extension-host")
 }
 
-fn run_host() -> Result<(), Box<dyn std::error::Error>> {
+fn repair_host_permissions() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(_write) = storage::begin_write_unless_read_only()? {
         host::repair_permissions()?;
     }
-    // A package job (onekvm-extension-job@.service) may hold the lock across a
-    // Core restart, which restarts this host. That job recovered interrupted
-    // transactions before it started and needs this host to finish, so do not
-    // wait for it.
-    match sys::try_with_startup_write_lock(|| transaction::recover_startup(&transaction::Layout::default())) {
-        Err(err) if err == sys::BUSY => {
-            eprintln!("extension host: a package job is running; skipping startup recovery");
-        }
-        Err(err) => eprintln!("extension host: recovery pending: {err}"),
-        Ok(()) => (),
+    Ok(())
+}
+
+/// Recovery can stop units or wait for an extension to start. Keep it off
+/// the bus thread so a slow, interrupted or busy recovery cannot delay service.
+fn run_host(
+    layout: transaction::Layout,
+    repair: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    with_lock: impl Fn(&dyn Fn() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+    serve: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    repair()?;
+    std::thread::Builder::new().name("extension-recovery".into()).spawn(move || {
+        retry_startup_recovery(
+            || with_lock(&|| transaction::recover_startup(&layout)),
+            std::thread::sleep,
+        );
+    })?;
+    serve()
+}
+
+fn retry_startup_recovery(
+    attempt: impl Fn() -> Result<(), String>,
+    wait: impl Fn(std::time::Duration),
+) {
+    use std::time::Duration;
+    let mut delay = Duration::from_secs(1);
+    while let Err(err) = attempt() {
+        eprintln!("extension host: recovery pending, retry in {} s: {err}", delay.as_secs());
+        wait(delay);
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
+}
+
+fn serve_host() -> Result<(), Box<dyn std::error::Error>> {
     let host = Box::into_raw(Box::new(host::Host::new()));
     let status = unsafe { ffi::onekvm_host_serve(host.cast()) };
     unsafe {
@@ -103,6 +132,52 @@ fn run_host() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::paths;
+
+    #[test]
+    fn host_serves_during_failed_startup_attempt_and_retries_without_cleaning_support() {
+        use crate::transaction::{Operation, Snapshot};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("onekvm-host-startup-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("status"), "").unwrap();
+        let snapshot = Snapshot::test_fixture(&root, "example", Operation::Change, |_, _| {
+            panic!("startup must not run opkg")
+        });
+        let active = root.join("transactions/example");
+        let journal = active.join("journal.json");
+        std::fs::write(journal, "incomplete journal").unwrap();
+        let queued = root.join("transactions/.committed.example.1");
+        let (attempted, attempts) = mpsc::channel();
+        super::run_host(snapshot.fixture_layout(), || Ok(()), move |recover| {
+            let result = recover();
+            if attempted.send(result.clone()).is_err() {
+                return Ok(());
+            }
+            result
+        }, || {
+            assert!(attempts.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+            snapshot.leave_committed_fixture();
+            attempts.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(!active.exists(), "startup recovery did not process its journal");
+            assert!(queued.join("committed").exists(), "startup ran package finalization");
+            Ok(())
+        }).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_backoff_stops_after_success_and_caps_the_delay() {
+        use std::cell::{Cell, RefCell};
+        let attempts = Cell::new(0);
+        let delays = RefCell::new(Vec::new());
+        super::retry_startup_recovery(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 9 { Ok(()) } else { Err("still pending".into()) }
+        }, |duration| delays.borrow_mut().push(duration.as_secs()));
+        assert_eq!(*delays.borrow(), [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
 
     #[test]
     fn id_pattern_accepts_oled() {

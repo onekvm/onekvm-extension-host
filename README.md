@@ -236,15 +236,25 @@ keeps any upgrade opkg applied during the failed installation.
 Uninstall removes extension-installed support packages once their last
 installed consumer is gone. The host keeps tracking a shared package until
 then. Each cleanup checks the active package database and the installed
-package's version, install time, ownership flags and opkg file list identity.
+package's version, architecture, install time, automatic-install marker
+and opkg file list identity.
 Upgraded, reinstalled and manually adopted packages are retained. Older
 name-only records and packages left by an interruption before opkg's result
 was recorded are also retained.
 
 If support cleanup fails after uninstall or rollback, the host logs it and
-keeps the remaining work for a later install or uninstall. The cleanup runs
-with a deadline. Startup restores interrupted extension payloads and state,
-and the host can serve while support cleanup is pending.
+keeps the remaining work for a later install or uninstall, including packages
+marked for removal by a failed package script. The cleanup runs
+with a deadline. On timeout the installed package database stays intact, and
+files already removed by opkg may stay absent until cleanup finishes. Startup
+recovery retries interrupted extension transactions while the host serves
+requests.
+
+Run direct opkg commands before or after extension install, uninstall, or
+recovery. Direct opkg commands bypass the extension manager lock. A package
+changed after the host's final identity check can still have its files removed
+before the host detects the change and defers cleanup. Changes between the
+final database check and publication can also race with cleanup.
 
 ## Native browser views
 

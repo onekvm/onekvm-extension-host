@@ -297,7 +297,16 @@ pub(crate) fn offline_config(config: &Path, lists: &Path, cache: &Path) -> Resul
 }
 
 pub(crate) fn offline_config_with_architectures(config: &Path, lists: &Path, cache: &Path, architectures: &str) -> Result<(), String> {
-    let mut conf = format!("dest root /\noption info_dir {INFO}\noption status_file {STATUS}\noption lists_dir {}\noption cache_dir {}\n", lists.display(), cache.display());
+    write_offline_config(config, lists, cache, Path::new(INFO), Path::new(STATUS), architectures)
+}
+
+pub(crate) fn write_offline_config(
+    config: &Path, lists: &Path, cache: &Path, info: &Path, status: &Path, architectures: &str,
+) -> Result<(), String> {
+    let mut conf = format!(
+        "dest root /\noption info_dir {}\noption status_file {}\noption lists_dir {}\noption cache_dir {}\n",
+        info.display(), status.display(), lists.display(), cache.display(),
+    );
     for line in architectures.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() == 3 && fields[0] == "arch" {
