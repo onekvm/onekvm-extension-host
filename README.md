@@ -233,6 +233,12 @@ Rollback removes newly installed support packages that no installed package
 still requires. A support package already installed before the transaction
 keeps any upgrade opkg applied during the failed installation.
 
+Uninstall removes unused support packages recorded as newly installed for the
+extension in the active opkg database. Packages already present at install time,
+and packages another installed package still needs, are retained. An older
+installation or a rebuilt slot database can lack that record. Its support
+packages are retained.
+
 ## Native browser views
 
 Settings pages and toolbox items accept `renderer: "web-component"` for native

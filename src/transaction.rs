@@ -1,5 +1,5 @@
 //! Recoverable transactions for one extension's payload, data and package state.
-//! Rollback removes newly installed dependencies that have no remaining users.
+//! Rollback and uninstall remove recorded dependencies that have no users.
 use crate::{
     control,
     paths, privileged_runtime,
@@ -55,6 +55,46 @@ pub struct Snapshot {
     privileged: bool,
     #[serde(default)]
     install_candidates: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PackageDatabase {
+    directory: PathBuf,
+    build_id: Option<String>,
+    kernel_magic: Option<String>,
+}
+
+impl PackageDatabase {
+    fn open(layout: &Layout) -> Result<Self, String> {
+        let directory = layout.status.parent().ok_or("missing opkg directory")?
+            .canonicalize().map_err(|err| err.to_string())?;
+        let read_marker = |name| read_optional(&directory.join(name));
+        Ok(Self {
+            build_id: read_marker(".baseline-build-id")?,
+            kernel_magic: read_marker(".baseline-kernel-magic")?,
+            directory,
+        })
+    }
+
+    fn support_path(&self, id: &str) -> PathBuf {
+        self.directory.join("onekvm-extension-support").join(format!("{id}.json"))
+    }
+}
+
+// The marker is written after frontend changes succeed. Once present, recovery
+// finishes support bookkeeping without restoring an uninstalled frontend.
+#[derive(Serialize, Deserialize)]
+enum SupportCommit {
+    Install { database: PackageDatabase, packages: BTreeSet<String> },
+    Remove { database: PackageDatabase },
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
+    }
 }
 
 fn package_name(paragraph: &str) -> &str {
@@ -307,12 +347,43 @@ impl Snapshot {
         self.save()
     }
     pub fn commit(&self) -> Result<(), String> {
+        self.commit_with(None)
+    }
+
+    pub fn commit_install(&self) -> Result<(), String> {
+        self.commit_with(self.install_support_commit()?)
+    }
+
+    fn install_support_commit(&self) -> Result<Option<SupportCommit>, String> {
+        if self.install_candidates.is_empty() {
+            return Ok(None);
+        }
+        let database = PackageDatabase::open(&self.layout)?;
+        let status = fs::read_to_string(&self.layout.status).map_err(|err| err.to_string())?;
+        let owned = owned_packages(&status, &self.id, &self.layout);
+        let installed = present_packages(&status)?;
+        let packages = self.install_candidates.iter().filter(|name| {
+            !owned.contains(*name) && installed.get(*name).is_some_and(|fields| {
+                !fields.contains_key("X-OneKVM-Extension-Manifest")
+            })
+        }).cloned().collect();
+        Ok(Some(SupportCommit::Install { database, packages }))
+    }
+
+    pub fn commit_removal(&self) -> Result<(), String> {
+        let database = PackageDatabase::open(&self.layout)?;
+        self.commit_with(Some(SupportCommit::Remove { database }))
+    }
+
+    fn commit_with(&self, action: Option<SupportCommit>) -> Result<(), String> {
         let _lock = self.payload_lock()?;
         // Mark committed before cleanup: a cleanup failure must never undo a
         // healthy upgrade on the next invocation.
-        sys::atomic_write(&self.directory().join("committed"), b"1\n", 0o600)?;
+        let directory = self.directory();
+        write_commit_marker(&directory, action)?;
         crate::contributions::changed()?;
-        crate::install::remove_extension_tree(&self.directory()).map_err(|e| e.to_string())
+        finish_committed(&self.layout, &directory, remove_opkg_dependencies)
+            .map_err(|err| format!("extension transaction committed, finalization pending: {err}"))
     }
     pub fn rollback(&self, restart: bool) -> Result<(), String> {
         self.rollback_with(
@@ -383,26 +454,9 @@ impl Snapshot {
     }
 
     fn remove_new_dependencies_with(&self, remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>) -> Result<(), String> {
-        if self.install_candidates.is_empty() {
-            return Ok(());
-        }
-        let status = fs::read_to_string(&self.layout.status).map_err(|e| e.to_string())?;
-        let packages = unused_dependencies(&status, &self.install_candidates)?;
-        if packages.is_empty() {
-            return Ok(());
-        }
-        for name in &packages {
-            crate::ipk::validate_dep_name(name)?;
-        }
-        remove(&self.directory(), &packages)?;
-
-        // opkg can succeed without changing state when a record no longer
-        // participates in its solver. Keep the journal in that case.
-        let current = fs::read_to_string(&self.layout.status).map_err(|e| e.to_string())?;
-        let installed = present_packages(&current)?;
-        if packages.iter().any(|name| installed.contains_key(name)) {
-            return Err("some newly installed dependencies could not be removed".into());
-        }
+        let Some(current) = remove_unused_support(
+            &self.layout, &self.directory(), &self.install_candidates, remove,
+        )? else { return Ok(()) };
         if let Some(original) = &self.full_status {
             let records = |status: &str| -> BTreeSet<String> {
                 status.split("\n\n").map(str::trim).filter(|part| !part.is_empty())
@@ -587,15 +641,87 @@ impl Snapshot {
 }
 
 fn remove_opkg_dependencies(directory: &Path, packages: &BTreeSet<String>) -> Result<(), String> {
-    let config = directory.join("rollback-opkg.conf");
+    let config = directory.join("support-remove-opkg.conf");
     let lists = directory.join("empty-lists");
     fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
     crate::package_policy::offline_config(&config, &lists, directory)?;
-    crate::install::log_install_message(&format!("Removing {} newly installed dependencies", packages.len()));
-    let config = config.to_str().ok_or("invalid rollback configuration path")?;
+    crate::install::log_install_message(&format!("Removing {} unused extension dependencies", packages.len()));
+    let config = config.to_str().ok_or("invalid support removal configuration path")?;
     let mut arguments = vec!["--conf", config, "--no-install-recommends", "remove"];
     arguments.extend(packages.iter().map(String::as_str));
     sys::opkg(&arguments)
+}
+
+fn remove_unused_support(
+    layout: &Layout,
+    directory: &Path,
+    candidates: &BTreeSet<String>,
+    remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let status = fs::read_to_string(&layout.status).map_err(|err| err.to_string())?;
+    let packages = unused_dependencies(&status, candidates)?;
+    if packages.is_empty() {
+        return Ok(None);
+    }
+    for name in &packages {
+        crate::ipk::validate_dep_name(name)?;
+    }
+    remove(directory, &packages)?;
+    // A zero exit can still leave records when opkg did not act on a name.
+    let current = fs::read_to_string(&layout.status).map_err(|err| err.to_string())?;
+    let installed = present_packages(&current)?;
+    if packages.iter().any(|name| installed.contains_key(name)) {
+        return Err("some newly installed dependencies could not be removed".into());
+    }
+    Ok(Some(current))
+}
+
+fn write_commit_marker(directory: &Path, action: Option<SupportCommit>) -> Result<(), String> {
+    let marker = match action {
+        Some(action) => serde_json::to_vec(&action).map_err(|err| err.to_string())?,
+        None => b"1\n".to_vec(),
+    };
+    sys::atomic_write(&directory.join("committed"), &marker, 0o600)
+}
+
+fn finish_committed(
+    layout: &Layout,
+    directory: &Path,
+    remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let marker = fs::read(directory.join("committed")).map_err(|err| err.to_string())?;
+    if marker != b"1\n" {
+        let id = directory.file_name().and_then(|name| name.to_str())
+            .filter(|id| paths::valid_id(id)).ok_or("invalid committed transaction id")?;
+        let action: SupportCommit = serde_json::from_slice(&marker).map_err(|err| err.to_string())?;
+        let active = PackageDatabase::open(layout)?;
+        let recorded = match &action {
+            SupportCommit::Install { database, .. } | SupportCommit::Remove { database } => database,
+        };
+        if recorded == &active {
+            let path = active.support_path(id);
+            let mut packages: BTreeSet<String> = read_optional(&path)?
+                .map(|text| serde_json::from_str(&text)).transpose().map_err(|err| err.to_string())?
+                .unwrap_or_default();
+            match action {
+                SupportCommit::Install { packages: new, .. } => {
+                    packages.extend(new);
+                    if !packages.is_empty() {
+                        let bytes = serde_json::to_vec(&packages).map_err(|err| err.to_string())?;
+                        sys::atomic_write(&path, &bytes, 0o600)?;
+                    }
+                }
+                SupportCommit::Remove { .. } => {
+                    remove_unused_support(layout, directory, &packages, remove)?;
+                    crate::install::remove_extension_tree(&path).map_err(|err| err.to_string())?;
+                }
+            }
+        }
+    }
+    crate::install::remove_extension_tree(directory).map_err(|err| err.to_string())
 }
 
 pub fn pending(id: &str) -> bool {
@@ -682,7 +808,7 @@ pub fn recover_all(restart: bool) -> Result<(), String> {
     for entry in entries {
         let directory = entry.map_err(|e| e.to_string())?.path();
         if directory.join("committed").exists() {
-            crate::install::remove_extension_tree(&directory).map_err(|e| e.to_string())?;
+            finish_committed(&Layout::default(), &directory, remove_opkg_dependencies)?;
             continue;
         }
         let snapshot: Snapshot = serde_json::from_slice(
@@ -702,6 +828,78 @@ pub fn recover_all(restart: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_prunes_only_support_recorded_at_install_and_retries_after_commit() {
+        let dir = std::env::temp_dir().join(format!("onekvm-support-remove-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let layout = Layout {
+            root: dir.join("transactions"), info: dir.join("info"), apps: dir.join("apps"),
+            status: dir.join("status"), ..Layout::default()
+        };
+        let row = |name: &str, extra: &str| format!(
+            "Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n{extra}\n"
+        );
+        let before = row("preinstalled", "");
+        fs::write(&layout.status, &before).unwrap();
+        let adoption = ["preinstalled", "shared-support", "unused-one", "unused-two",
+            "onekvm-extension-samba", privileged_runtime::PACKAGE, "onekvm-extension-other"];
+        let install = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false,
+            adoption.map(str::to_owned).into()).unwrap();
+        let other = row("onekvm-extension-other", "X-OneKVM-Extension-Manifest: fixture\nDepends: shared-support\n");
+        let kept = format!("{before}{other}{}", row("shared-support", ""));
+        let after = format!("{kept}{}{}", row("unused-one", ""), row("unused-two", ""));
+        fs::write(&layout.status, format!("{after}{}{}",
+            row("onekvm-extension-samba", "Depends: shared-support, unused-one, unused-two\n"),
+            row(privileged_runtime::PACKAGE, ""))).unwrap();
+        let database = PackageDatabase::open(&layout).unwrap();
+        let ledger = database.support_path("samba");
+        write_commit_marker(&install.directory(), install.install_support_commit().unwrap()).unwrap();
+        finish_committed(&layout, &install.directory(), |_, _| panic!("install pruned packages")).unwrap();
+        assert_eq!(serde_json::from_str::<BTreeSet<String>>(&fs::read_to_string(&ledger).unwrap()).unwrap(),
+            ["shared-support", "unused-one", "unused-two"].map(str::to_owned).into());
+
+        let removal = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), true,
+            BTreeSet::new()).unwrap();
+        fs::write(&layout.status, &after).unwrap();
+        let directory = removal.directory();
+        write_commit_marker(&directory, Some(SupportCommit::Remove { database })).unwrap();
+        assert_eq!(finish_committed(&layout, &directory, |_, packages| {
+            assert_eq!(packages, &BTreeSet::from(["unused-one".into(), "unused-two".into()]));
+            fs::write(&layout.status, format!("{kept}{}", row("unused-two", ""))).unwrap();
+            Err("interrupted after first removal".into())
+        }).unwrap_err(), "interrupted after first removal");
+        assert!(directory.join("committed").exists());
+        assert!(ledger.exists());
+        finish_committed(&layout, &directory, |_, packages| {
+            assert_eq!(packages, &BTreeSet::from(["unused-two".into()]));
+            fs::write(&layout.status, &kept).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read_to_string(&layout.status).unwrap(), kept);
+        assert!(!directory.exists());
+        assert!(!ledger.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn committed_remove_does_not_prune_packages_from_a_different_build() {
+        let dir = std::env::temp_dir().join(format!("onekvm-support-slot-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let layout = Layout { status: dir.join("status"), ..Layout::default() };
+        let journal = dir.join("journal/samba");
+        let build = dir.join(".baseline-build-id");
+        fs::write(&build, "build-a").unwrap();
+        let database = PackageDatabase::open(&layout).unwrap();
+        let ledger = database.support_path("samba");
+        write_commit_marker(&journal, Some(SupportCommit::Remove { database })).unwrap();
+        fs::write(&build, "build-b").unwrap();
+        sys::atomic_write(&ledger, b"[\"support-from-build-b\"]", 0o600).unwrap();
+        finish_committed(&layout, &journal, |_, _| panic!("changed build was pruned")).unwrap();
+        assert!(ledger.exists());
+        assert!(!journal.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn support_cleanup_respects_the_remaining_dependency_closure() {

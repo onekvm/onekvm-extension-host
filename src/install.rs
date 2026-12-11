@@ -1054,7 +1054,7 @@ fn commit_installed_package(
         Ok(())
     })();
     match result {
-        Ok(()) => prep.snapshot.commit(),
+        Ok(()) => prep.snapshot.commit_install(),
         Err(error) => crate::transaction::failed(&prep.snapshot, error),
     }
 }
@@ -1234,7 +1234,7 @@ fn remove_transaction(id: &str, purge: bool) -> Result<(), String> {
         Ok(())
     })();
     match result {
-        Ok(()) => snapshot.commit(),
+        Ok(()) => snapshot.commit_removal(),
         Err(error) => crate::transaction::failed(&snapshot, error),
     }
 }
