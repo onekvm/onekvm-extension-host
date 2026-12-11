@@ -3,6 +3,7 @@
 #include <linux/capability.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,6 +11,10 @@
 #include <string.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-daemon.h>
+#include <systemd/sd-event.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <time.h>
 
 #define HOST_NAME "org.onekvm.ExtensionHost1"
@@ -1163,7 +1168,18 @@ static int append_string_array(sd_bus_message *message, char **values, size_t co
     return sd_bus_message_close_container(message);
 }
 
+struct host_server {
+    void *host;
+    int done_fd;
+    pthread_t worker;
+    sd_bus_message *pending;
+    const char *id, *method, *request;
+    char *response, *error;
+    int status;
+};
+
 static int host_apply_config(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    struct host_server *server = userdata;
     const char *id = NULL, *settings = NULL;
     uint64_t revision = 0;
     char **keys = NULL;
@@ -1175,7 +1191,7 @@ static int host_apply_config(sd_bus_message *message, void *userdata, sd_bus_err
     result = read_string_array(message, &keys, &nkeys);
     if (result < 0)
         return result;
-    result = onekvm_host_apply_config(userdata, id, revision, settings, keys, nkeys, &err);
+    result = onekvm_host_apply_config(server->host, id, revision, settings, keys, nkeys, &err);
     free_string_array(keys, nkeys);
     if (result != 0)
         return fail(error, err);
@@ -1184,13 +1200,14 @@ static int host_apply_config(sd_bus_message *message, void *userdata, sd_bus_err
 }
 
 static int host_simple(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    struct host_server *server = userdata;
     const char *id = NULL;
     uint64_t revision = 0;
     char *err = NULL;
     int result = sd_bus_message_read(message, "st", &id, &revision);
     if (result < 0)
         return result;
-    result = onekvm_host_simple(userdata, sd_bus_message_get_member(message), id, revision, &err);
+    result = onekvm_host_simple(server->host, sd_bus_message_get_member(message), id, revision, &err);
     if (result != 0)
         return fail(error, err);
     free(err);
@@ -1198,12 +1215,13 @@ static int host_simple(sd_bus_message *message, void *userdata, sd_bus_error *er
 }
 
 static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    struct host_server *server = userdata;
     const char *generation = NULL;
     char *err = NULL;
     int result = sd_bus_message_read(message, "s", &generation);
     if (result < 0)
         return result;
-    result = onekvm_host_reconcile_all(userdata, generation, &err);
+    result = onekvm_host_reconcile_all(server->host, generation, &err);
     /* Always mark the Type=notify unit ready after the first reconcile attempt.
      * A single extension failure (e.g. transient unit start) must not leave the
      * host activating until TimeoutStartSec and block the rest of the system. */
@@ -1223,21 +1241,79 @@ static int host_reconcile_all(sd_bus_message *message, void *userdata, sd_bus_er
 }
 
 static int host_prewarm(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    struct host_server *server = userdata;
     char *err = NULL;
-    int result = onekvm_host_prewarm(userdata, &err);
+    int result = onekvm_host_prewarm(server->host, &err);
     if (result != 0)
         return fail_status(error, result, err);
     free(err);
     return sd_bus_reply_method_return(message, "");
 }
 
+static void *run_marketplace_job(void *userdata) {
+    struct host_server *server = userdata;
+    server->status = onekvm_host_invoke(server->host, server->id, server->method,
+                                       server->request, &server->response, &server->error);
+    while (eventfd_write(server->done_fd, 1) < 0 && errno == EINTR)
+        ;
+    return NULL;
+}
+
+static void finish_marketplace_job(struct host_server *server, bool reply) {
+    if (!server->pending)
+        return;
+    pthread_join(server->worker, NULL);
+    if (reply && server->status == 0) {
+        sd_bus_reply_method_return(server->pending, "s",
+                                   server->response ? server->response : "null");
+    } else if (reply) {
+        sd_bus_reply_method_errorf(server->pending, HOST_ERR, "%s",
+                                  server->error ? server->error : "extension host failed");
+    }
+    server->pending = sd_bus_message_unref(server->pending);
+    free(server->response);
+    free(server->error);
+    server->response = server->error = NULL;
+}
+
+static int marketplace_job_done(sd_event_source *source, int fd, uint32_t events, void *userdata) {
+    (void)source;
+    (void)events;
+    eventfd_t count;
+    if (eventfd_read(fd, &count) == 0)
+        finish_marketplace_job(userdata, true);
+    return 0;
+}
+
+static bool is_marketplace_job(const char *id, const char *method) {
+    return strcmp(id, "plugin-marketplace") == 0
+        && (strcmp(method, "remove_package") == 0 || strcmp(method, "install_package") == 0);
+}
+
 static int host_invoke(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    struct host_server *server = userdata;
     const char *id = NULL, *method = NULL, *request = NULL;
     char *response = NULL, *err = NULL;
     int result = sd_bus_message_read(message, "sss", &id, &method, &request);
     if (result < 0)
         return result;
-    result = onekvm_host_invoke(userdata, id, method, request, &response, &err);
+    if (is_marketplace_job(id, method)) {
+        if (server->pending)
+            return fail_status(error, 1, strdup("another marketplace package request is running"));
+        // Package jobs can call this host to quiesce or restore an extension.
+        // Keep servicing the bus while the job runs on its own connection.
+        server->pending = sd_bus_message_ref(message);
+        server->id = id;
+        server->method = method;
+        server->request = request;
+        result = pthread_create(&server->worker, NULL, run_marketplace_job, server);
+        if (result != 0) {
+            server->pending = sd_bus_message_unref(server->pending);
+            return -result;
+        }
+        return 1;
+    }
+    result = onekvm_host_invoke(server->host, id, method, request, &response, &err);
     if (result != 0) {
         free(response);
         return fail(error, err);
@@ -1278,10 +1354,29 @@ static const sd_bus_vtable host_vtable[] = {
 
 int onekvm_host_serve(void *host) {
     sd_bus *bus = NULL;
+    sd_event *event = NULL;
+    struct host_server server = { .host = host, .done_fd = -1 };
     int result = sd_bus_default_system(&bus);
     if (result < 0)
         return result;
-    result = sd_bus_add_object_vtable(bus, NULL, HOST_PATH, HOST_IFACE, host_vtable, host);
+    result = sd_event_new(&event);
+    if (result < 0)
+        goto out;
+    server.done_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (server.done_fd < 0) {
+        result = -errno;
+        goto out;
+    }
+    result = sd_event_add_io(event, NULL, server.done_fd, EPOLLIN, marketplace_job_done, &server);
+    if (result < 0)
+        goto out;
+    result = sd_bus_attach_event(bus, event, 0);
+    if (result < 0)
+        goto out;
+    result = sd_bus_set_exit_on_disconnect(bus, true);
+    if (result < 0)
+        goto out;
+    result = sd_bus_add_object_vtable(bus, NULL, HOST_PATH, HOST_IFACE, host_vtable, &server);
     if (result < 0)
         goto out;
     result = sd_bus_add_match(bus, NULL,
@@ -1295,18 +1390,15 @@ int onekvm_host_serve(void *host) {
     result = sd_bus_request_name(bus, HOST_NAME, 0);
     if (result < 0)
         goto out;
-    for (;;) {
-        result = sd_bus_process(bus, NULL);
-        if (result < 0)
-            goto out;
-        if (result > 0)
-            continue;
-        result = sd_bus_wait(bus, UINT64_MAX);
-        if (result < 0)
-            goto out;
-    }
+    result = sd_event_loop(event);
+    if (result >= 0)
+        result = -ENOTCONN;
 out:
+    finish_marketplace_job(&server, false);
     sd_bus_unref(bus);
+    sd_event_unref(event);
+    if (server.done_fd >= 0)
+        close(server.done_fd);
     return result;
 }
 
