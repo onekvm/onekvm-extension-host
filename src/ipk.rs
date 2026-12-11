@@ -360,7 +360,7 @@ fn parse_dependency(value: &str) -> Result<(String, String, String), String> {
     Ok((value.to_owned(), String::new(), String::new()))
 }
 
-fn validate_dep_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_dep_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     if matches!(chars.next(), Some('a'..='z' | '0'..='9'))
         && chars

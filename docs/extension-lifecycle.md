@@ -79,6 +79,9 @@ On failure, the manager stops the new runtime and restores the previous payload,
 plugin data (including failed configuration/database migrations), package
 records, active version and enabled state. Snapshot I/O is delegated to the
 root-only host when Core's CLI child lacks filesystem access capabilities.
+The rollback removes packages first installed by the failed transaction if no
+remaining installed package requires them. If opkg cannot complete removal,
+recovery reports the failure with the journal available for retry.
 Recovery errors are returned with the retained snapshot location. A durable
 commit marker prevents cleanup failures from rolling back a healthy upgrade.
 Interrupted transactions are recovered before host startup or the next CLI
@@ -158,14 +161,16 @@ with package identity and vermagic checked before registration. Package scripts
 are not run. Records are published after payload validation, so retrying an
 interrupted copy does not duplicate installed records. This also handles older
 Web upload clients that leave same-kernel updates in the `prepared` phase.
-Shared plugin payloads can remain active after their owning slot-local package
-record has disappeared. In that case, migration uses the version-matched dependency
-metadata retained by the host (or another slot's matching control record) as the
-root of the dependency closure. It restores the real dependency packages and
-matching optional modules without synthesizing a plugin ownership/file record.
-Same-kernel preflight inventories these plugins too and reports missing metadata
-or unsatisfied dependency versions before installation instead of declaring an
-empty migration successful. Target-image packages still take precedence.
+Direct RAUC upgrades can seed the target slot with only its image package
+records. Shared payloads without an installed record in that slot stay inactive
+and are omitted from the installed list. This applies to both release and debug
+IPKs. A prepared update can restore package records with their original file
+lists when the payload and kernel match. If only dependency metadata survives
+in an older prepared update, its dependency closure can be restored, but the
+plugin needs to be reinstalled to regain package ownership in the active slot.
+`onekvm-extension remove <id>` can clean up inactive payloads as well. It clears
+the selected version and stops and removes extension runtime state while keeping
+settings, user data and the dedicated account as with a regular removal.
 
 Extension enable flags, settings and data are preserved without modification.
 If optional payload validation fails on this identical-kernel path, the update

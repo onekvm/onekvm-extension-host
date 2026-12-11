@@ -684,6 +684,7 @@ fn catalog_fingerprint() -> Result<String, String> {
 }
 
 fn write_fingerprint(hash: &mut Sha256) -> Result<(), String> {
+    fingerprint_path(hash, Path::new(crate::package_policy::STATUS))?;
     fingerprint_path(hash, Path::new(paths::CONTRIBUTIONS_GENERATION))?;
     fingerprint_path(hash, Path::new(paths::GENERATION_PATH))?;
     fingerprint_path(hash, Path::new(paths::APPS_ROOT))?;

@@ -48,7 +48,7 @@ fn closure(
                             .find(|(_, p)| p.provides.split(',').any(|v| v.trim() == dep.name))
                     });
                 if let Some((name, _)) = candidate
-                    .filter(|(_, p)| version_matches(&p.version, &dep.compare, &dep.version))
+                    .filter(|(_, p)| control::version_matches(&p.version, &dep.compare, &dep.version))
                 {
                     selected = Some(name.clone());
                     break;
@@ -226,7 +226,7 @@ pub(super) fn restore(plan: &Plan) -> Result<(), String> {
         return Err("opkg database does not belong to the booted slot".into());
     }
     let target = database(&fs::read(target_db.join("status")).map_err(|e| e.to_string())?)?;
-    let plugins = inventory()?;
+    let plugins = inventory(Some(&plan.plugins))?;
     for plugin in &plugins {
         let name = format!("onekvm-extension-{}", plugin.id);
         if !plan.retained.contains_key(&name) || target.contains_key(&name) {

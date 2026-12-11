@@ -295,6 +295,9 @@ fn inspect_local_upload(filename: &str) -> Result<InspectedUpload, String> {
 }
 
 pub fn resolve_extension_package(name: &str) -> Result<String, String> {
+    if name == privileged_runtime::PACKAGE {
+        return Err("Install the Samba frontend from the OneKVM release-signed feed to install onekvm-samba-runtime as its dependency".into());
+    }
     if paths::valid_package_name(name) {
         return Ok(name.to_owned());
     }
@@ -499,8 +502,8 @@ pub fn install_package(name: &str) -> Result<(), String> {
 }
 
 pub fn install_package_with_options(name: &str, wait: bool, size_bytes: u64, enable_after_install: Option<bool>) -> Result<(), String> {
-    crate::network_policy::require("extensions")?;
     let package_name = resolve_extension_package(name)?;
+    crate::network_policy::require("extensions")?;
     start_install_job(&package_name, size_bytes, enable_after_install)?;
     if wait {
         join_install_job()
@@ -634,7 +637,7 @@ fn install_package_job(package_name: &str, size_bytes: u64, enable_after_install
                 &tmp, &cache, &[], false, &info, &opkg_status,
             )?;
             log_install_message("Saving previous extension state");
-            let prep = prepare_installed_upgrade(&info, enable_after_install)?;
+            let prep = prepare_installed_upgrade(&info, enable_after_install, plan.packages)?;
             set_progress(
                 "install",
                 Some(0),
@@ -958,7 +961,7 @@ fn enabled_after_install(manifest: &crate::manifest::Manifest, state: &crate::st
     requested.unwrap_or_else(|| crate::state::starts_enabled(manifest))
 }
 
-fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Result<UpgradePrep, String> {
+fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>, packages: BTreeSet<String>) -> Result<UpgradePrep, String> {
     host::validate_device_variant(&info.manifest)?;
     if info.manifest.id == privileged_runtime::OWNER && info.manifest.privileged_runtime.is_none() {
         let layout = privileged_runtime::Layout::default();
@@ -975,14 +978,11 @@ fn prepare_installed_upgrade(info: &PackageInfo, requested: Option<bool>) -> Res
     if !existing_install && enabled_after_install {
         memory::validate(&info.manifest.id, &info.manifest)?;
     }
-    let was_running = state.enabled
-        || crate::sandbox::is_active(&paths::unit_name(&info.manifest.id))
-        || crate::sandbox::is_active(&paths::helper_unit(&info.manifest.id));
     let mut snapshot = crate::transaction::Snapshot::begin(
-        &info.manifest.id, info.manifest.privileged_runtime.is_some(),
+        &info.manifest.id, info.manifest.privileged_runtime.is_some(), packages,
     )?;
     let preparation = (|| {
-        if was_running {
+        if state.enabled && existing_install {
             lifecycle::disable_unlocked(&info.manifest.id)?;
         }
         if info.manifest.privileged_runtime.is_some() {
@@ -1078,7 +1078,7 @@ fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_
         let plan = crate::package_policy::offline_install_arguments(
             &tmp, &cache, filenames, true, info, &opkg_status,
         )?;
-        let prep = prepare_installed_upgrade(info, enable_after_install)?;
+        let prep = prepare_installed_upgrade(info, enable_after_install, plan.packages)?;
         if let Err(err) = run_opkg_progress(
             &tmp,
             &cache,
@@ -1095,7 +1095,18 @@ fn install_validated_unlocked(info: &PackageInfo, filenames: &[PathBuf], enable_
     result
 }
 
-fn stop_before_removal(id: &str, state: &crate::state::PluginState) -> Result<(), String> {
+fn stop_before_removal(id: &str, state: &crate::state::PluginState, installed: bool) -> Result<(), String> {
+    if !installed {
+        // There is no active package. Stop known units without running its
+        // controller through the regular disable hook.
+        let saved = crate::manifest::load_saved_payload(id, &state.active_version)
+            .ok().flatten().or_else(|| crate::manifest::load_saved_payload(id, "").ok().flatten());
+        if let Some(extension) = saved {
+            host::stop_declared_service_units(&extension.manifest, true)?;
+            crate::runtime_image::stop(&extension)?;
+        }
+        return host::stop_extension_runtime(id);
+    }
     let helper_active = crate::sandbox::is_active(&paths::helper_unit(id));
     let legacy_active = crate::sandbox::is_active(&paths::unit_name(id));
     if state.enabled {
@@ -1126,15 +1137,7 @@ pub fn remove_package(name: &str) -> Result<(), String> {
     let id = package_name.trim_start_matches("onekvm-extension-");
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |state, drifted| {
-            sys::opkg(&["remove", &package_name])?;
-            remove_privileged_runtime(id, drifted)?;
-            crate::runtime_image::forget_authenticated(id)?;
-            state.enabled = false;
-            state.active_version.clear();
-            state.revision += 1;
-            write_state(id, state)
-        })
+        remove_transaction(id, false)
     })
 }
 
@@ -1147,62 +1150,48 @@ pub fn purge(id: &str) -> Result<(), String> {
     }
     sys::with_lock(|| {
         crate::transaction::recover_all(true)?;
-        remove_transaction(id, |_, drifted| {
-            let package_name = format!("onekvm-extension-{id}");
-            if package_installed(&package_name) {
-                sys::opkg(&["remove", &package_name])?;
-            }
-            remove_privileged_runtime(id, drifted)?;
-            crate::runtime_image::forget_authenticated(id)?;
-            for name in [
-                Path::new(paths::APPS_ROOT).join(id),
-                Path::new(paths::APP_DATA_ROOT).join(id),
-                Path::new(paths::RUNTIME_ROOT).join(id),
-            ] {
-                if let Err(err) = remove_extension_tree(&name) {
-                    if err.kind() != io::ErrorKind::NotFound {
-                        return Err(err.to_string());
-                    }
-                }
-            }
-            match fs::remove_file(paths::state_path(id)) {
-                Ok(()) => crate::contributions::changed(),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => crate::contributions::changed(),
-                Err(err) => Err(err.to_string()),
-            }
-        })
+        remove_transaction(id, true)
     })
 }
 
-fn remove_privileged_runtime(id: &str, drifted: bool) -> Result<(), String> {
-    let layout = privileged_runtime::Layout::default();
-    if id == privileged_runtime::OWNER && layout.record.exists() {
-        if drifted {
-            // opkg follows parent directories when unlinking listed paths.
-            // Remove the owned tree first so symlink drift cannot redirect it.
-            privileged_runtime::remove_owned_path(&layout.payload)?;
-        }
-        sys::opkg(&["remove", privileged_runtime::PACKAGE])?;
-        privileged_runtime::clear(&layout)?;
+fn remove_local_payload(id: &str) -> Result<(), String> {
+    for root in [paths::APPS_ROOT, paths::RUNTIME_ROOT] {
+        remove_extension_tree(&Path::new(root).join(id)).map_err(|err| err.to_string())?;
     }
+    crate::state::remove_authorization(id);
     Ok(())
 }
 
-fn remove_transaction(
-    id: &str,
-    remove: impl FnOnce(&mut crate::state::PluginState, bool) -> Result<(), String>,
-) -> Result<(), String> {
+fn remove_privileged_runtime(runtime: &privileged_runtime::Removal) -> Result<(), String> {
+    let layout = privileged_runtime::Layout::default();
+    if runtime.drift.is_some() {
+        // opkg follows parent directories when unlinking listed paths.
+        // Remove the owned tree first so symlink drift cannot redirect it.
+        privileged_runtime::remove_owned_path(&layout.payload)?;
+    }
+    let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
+    if privileged_runtime::package_present(&status) {
+        sys::opkg(&["remove", privileged_runtime::PACKAGE])?;
+    }
+    privileged_runtime::clear(&layout)
+}
+
+fn remove_transaction(id: &str, purge: bool) -> Result<(), String> {
+    let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
+    let package = format!("onekvm-extension-{id}");
+    let installed = crate::package_policy::installed_package(&status, &package);
+    let present = crate::package_policy::package_states(&status, &package)
+        .any(|state| !matches!(state, "not-installed" | "config-files"));
     crate::package_policy::reject_installed_scripts(
-        Path::new(crate::package_policy::INFO), &format!("onekvm-extension-{id}"),
+        Path::new(crate::package_policy::INFO), &package,
     )?;
     let layout = privileged_runtime::Layout::default();
     let runtime = if id == privileged_runtime::OWNER {
-        let status = fs::read_to_string(crate::package_policy::STATUS).map_err(|err| err.to_string())?;
         privileged_runtime::check_removal(&status, Path::new(crate::package_policy::INFO), &layout)?
     } else {
         None
     };
-    let mut snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some())?;
+    let mut snapshot = crate::transaction::Snapshot::begin(id, runtime.is_some(), BTreeSet::new())?;
     let drift = runtime.as_ref().and_then(|runtime| runtime.drift.as_deref());
     let result = (|| {
         if let Some(error) = drift {
@@ -1211,12 +1200,35 @@ fn remove_transaction(
         if runtime.is_some() {
             privileged_runtime::quarantine_units(&layout, sys::run)?;
         }
-        stop_before_removal(id, &snapshot.state)?;
+        stop_before_removal(id, &snapshot.state, installed)?;
         if runtime.is_some() {
             privileged_runtime::stop(id)?;
         }
         snapshot.capture()?;
-        remove(&mut read_state(id)?, drift.is_some())
+        if present {
+            sys::opkg(&["remove", &package])?;
+        }
+        if let Some(runtime) = runtime.as_ref() {
+            remove_privileged_runtime(runtime)?;
+        }
+        crate::runtime_image::forget_authenticated(id)?;
+        remove_local_payload(id)?;
+        if purge {
+            remove_extension_tree(&Path::new(paths::APP_DATA_ROOT).join(id))
+                .map_err(|err| err.to_string())?;
+            match fs::remove_file(paths::state_path(id)) {
+                Ok(()) => (),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.to_string()),
+            }
+        } else if paths::state_path(id).exists() {
+            let mut state = read_state(id)?;
+            state.enabled = false;
+            state.active_version.clear();
+            state.revision += 1;
+            write_state(id, &state)?;
+        }
+        Ok(())
     })();
     match result {
         Ok(()) => snapshot.commit(),
@@ -1250,10 +1262,6 @@ pub(crate) fn remove_extension_tree(path: &Path) -> io::Result<()> {
         remove_extension_tree(&entry?.path())?;
     }
     fs::remove_dir(path)
-}
-
-fn package_installed(name: &str) -> bool {
-    package_installed_version(name).1
 }
 
 fn package_installed_version(name: &str) -> (String, bool) {
@@ -1404,6 +1412,13 @@ mod tests {
         assert!(
             validate_local_upload_path("/var/tmp/onekvm/extension-uploads/../x.upload").is_err()
         );
+    }
+
+    #[test]
+    fn standalone_samba_runtime_is_rejected_before_network_or_opkg() {
+        let error = super::install_package(crate::privileged_runtime::PACKAGE).unwrap_err();
+        assert!(error.contains("Install the Samba frontend from the OneKVM release-signed feed"));
+        assert_eq!(super::resolve_extension_package("samba").unwrap(), "onekvm-extension-samba");
     }
 
     #[test]

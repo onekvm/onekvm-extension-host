@@ -51,11 +51,30 @@ fn protected_packages(status: &str) -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-fn installed_package(status: &str, name: &str) -> bool {
-    status.split("\n\n").filter_map(|stanza| parse_control(stanza.as_bytes()).ok()).any(|fields| {
-        fields.get("Package").is_some_and(|package| package == name)
-            && fields.get("Status").is_some_and(|value| value.split_whitespace().last() == Some("installed"))
+pub(crate) fn installed_package(status: &str, name: &str) -> bool {
+    package_states(status, name).any(|state| state == "installed")
+}
+
+pub(crate) fn package_states<'a>(status: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    status.split("\n\n").filter_map(move |stanza| {
+        let package = stanza.lines().find_map(|line| line.strip_prefix("Package: "))?;
+        if package.trim() != name {
+            return None;
+        }
+        stanza.lines().find_map(|line| line.strip_prefix("Status: "))?.split_whitespace().last()
     })
+}
+
+pub(crate) fn extension_installed(id: &str) -> Result<bool, String> {
+    extension_installed_at(Path::new(STATUS), id)
+}
+
+pub(crate) fn extension_installed_at(status: &Path, id: &str) -> Result<bool, String> {
+    if !crate::paths::valid_id(id) {
+        return Err(format!("invalid extension id {id:?}"));
+    }
+    let status = fs::read_to_string(status).map_err(|error| format!("read active opkg status: {error}"))?;
+    Ok(installed_package(&status, &format!("onekvm-extension-{id}")))
 }
 
 pub(crate) fn read_install_status(path: &Path) -> Result<String, String> {
@@ -147,6 +166,8 @@ fn checked_payloads(
     for path in files {
         let fields = crate::ipk::read_package_control(&path)?;
         let name = &fields["Package"];
+        // These names may later be passed back to opkg as exact remove targets.
+        crate::ipk::validate_dep_name(name)?;
         if protected.contains(name) {
             return Err(format!(
                 "dependency {name} belongs to the system image; {UPDATE_HINT}"
@@ -225,6 +246,18 @@ pub(crate) fn authorize_downloads(
 pub struct InstallPlan {
     pub arguments: Vec<String>,
     pub runtime: Option<privileged_runtime::Runtime>,
+    pub packages: BTreeSet<String>,
+}
+
+pub(crate) fn offline_config(config: &Path, lists: &Path, cache: &Path) -> Result<(), String> {
+    let mut conf = format!("dest root /\noption info_dir {INFO}\noption status_file {STATUS}\noption lists_dir {}\noption cache_dir {}\n", lists.display(), cache.display());
+    for line in String::from_utf8_lossy(&crate::sys::opkg_output(&["print-architecture"])?).lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() == 3 && fields[0] == "arch" {
+            conf.push_str(&format!("arch {} {}\n", fields[1], fields[2]));
+        }
+    }
+    crate::sys::atomic_write(config, conf.as_bytes(), 0o600)
 }
 
 pub fn offline_install_arguments(
@@ -271,15 +304,7 @@ pub fn offline_install_arguments(
     let empty = tmp.join("empty-lists");
     fs::create_dir_all(&empty).map_err(|error| error.to_string())?;
     let config = tmp.join("offline.conf");
-    let mut conf = format!("dest root /\noption info_dir /var/lib/opkg/info\noption status_file /var/lib/opkg/status\noption lists_dir {}\noption cache_dir {}\n", empty.display(), cache.display());
-    for line in String::from_utf8_lossy(&crate::sys::opkg_output(&["print-architecture"])?).lines()
-    {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() == 3 && fields[0] == "arch" {
-            conf.push_str(&format!("arch {} {}\n", fields[1], fields[2]));
-        }
-    }
-    crate::sys::atomic_write(&config, conf.as_bytes(), 0o600)?;
+    offline_config(&config, &empty, cache)?;
     let mut arguments = vec!["--conf".into(), config.to_string_lossy().into_owned()];
     if reinstall {
         arguments.push("--force-reinstall".into());
@@ -287,13 +312,13 @@ pub fn offline_install_arguments(
     arguments.push("install".into());
     arguments.extend(
         packages
-            .into_values()
+            .values()
             .map(|(_, path)| path.to_string_lossy().into_owned()),
     );
     crate::install::log_install_message(
         "Verified optional dependencies; system-image packages are protected",
     );
-    Ok(InstallPlan { arguments, runtime })
+    Ok(InstallPlan { arguments, runtime, packages: packages.into_keys().collect() })
 }
 
 #[cfg(test)]

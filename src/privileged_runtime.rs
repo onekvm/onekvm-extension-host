@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{control::parse_control, ipk, manifest::Manifest, paths, sys};
+use crate::{ipk, manifest::Manifest, paths, sys};
 
 pub const OWNER: &str = "samba";
 pub const PACKAGE: &str = "onekvm-samba-runtime";
@@ -104,15 +104,7 @@ pub fn is_candidate(fields: &BTreeMap<String, String>) -> bool {
 const LEGACY_REMOVAL: &str = "Legacy Samba runtime is present. As root, run `opkg remove onekvm-extension-samba onekvm-samba-runtime`, then install Samba again. This manual removal runs the old package's removal scripts once.";
 
 fn previous_record(status: &str, info: &Path, layout: &Layout) -> Result<Option<Runtime>, String> {
-    let installed = status
-        .split("\n\n")
-        .filter_map(|part| parse_control(part.as_bytes()).ok())
-        .any(|fields| {
-            fields.get("Package").is_some_and(|name| name == PACKAGE)
-                && fields
-                    .get("Status")
-                    .is_some_and(|state| !state.ends_with(" not-installed"))
-        });
+    let installed = package_present(status);
     crate::package_policy::reject_installed_scripts(info, PACKAGE)
         .map_err(|_| LEGACY_REMOVAL.to_string())?;
     if installed {
@@ -121,9 +113,14 @@ fn previous_record(status: &str, info: &Path, layout: &Layout) -> Result<Option<
         });
     }
     if layout.record.exists() || layout.payload.exists() {
-        return Err("Samba privileged runtime files are present without an opkg record".into());
+        return Err("Samba privileged runtime files have no active opkg record. Run `onekvm-extension remove samba`, then install Samba again.".into());
     }
     Ok(None)
+}
+
+pub(crate) fn package_present(status: &str) -> bool {
+    crate::package_policy::package_states(status, PACKAGE)
+        .any(|state| !matches!(state, "not-installed" | "config-files"))
 }
 
 /// Refuse a damaged installation before replacing or starting its payload.
@@ -150,8 +147,15 @@ pub fn check_removal(
     info: &Path,
     layout: &Layout,
 ) -> Result<Option<Removal>, String> {
-    let Some(runtime) = previous_record(status, info, layout)? else {
-        return Ok(None);
+    let orphan = !package_present(status) && [ &layout.record, &layout.payload, &layout.state, &layout.volatile ]
+        .iter().any(|path| fs::symlink_metadata(path).is_ok());
+    let runtime = if orphan {
+        crate::package_policy::reject_installed_scripts(info, PACKAGE)
+            .map_err(|_| LEGACY_REMOVAL.to_string())?;
+        None
+    } else {
+        let Some(runtime) = previous_record(status, info, layout)? else { return Ok(None) };
+        Some(runtime)
     };
     // A shared parent outside the runtime payload must be safe even when
     // one of the package's own paths has changed type or content.
@@ -160,12 +164,16 @@ pub fn check_removal(
         .parent()
         .ok_or("missing privileged runtime parent")?;
     check_directory(parent)?;
+    let Some(runtime) = runtime else {
+        return Ok(Some(Removal { drift: Some("privileged runtime has no active opkg record".into()) }));
+    };
     let drift = verify_files(layout, &runtime)
         .and_then(|()| {
             for unit in [MANAGER, SMBD] {
                 let path = layout.units.join(unit);
                 match fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(_) if is_mask(&path) => continue,
                     Ok(_)
                         if crate::feed_keys::root_owned_source(&path)
                             && runtime.files.get(&format!("systemd/{unit}"))
@@ -192,6 +200,9 @@ pub fn quarantine_units(
     for unit in [MANAGER, SMBD] {
         remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
         let path = layout.units.join(unit);
+        if is_mask(&path) {
+            continue;
+        }
         remove_owned_path(&path)?;
         sys::atomic_write(&path, b"[Service]\nExecStart=/bin/false\n", 0o644)?;
     }
@@ -424,9 +435,11 @@ fn apply_layout(
     run: impl Fn(&str, &[String]) -> Result<(), String>,
 ) -> Result<(), String> {
     verify_files(layout, runtime)?;
+    // The only accepted sysusers declaration is `g onekvm-samba -`.
+    // Shadow is already part of the host platform on every machine.
     run(
-        "/usr/bin/systemd-sysusers",
-        &[layout.payload.join(SYSUSERS).display().to_string()],
+        "/usr/sbin/groupadd",
+        &["--system".into(), "--force".into(), "onekvm-samba".into()],
     )?;
     run(
         "/usr/bin/systemd-tmpfiles",
@@ -439,6 +452,9 @@ fn apply_layout(
         let bytes =
             fs::read(layout.payload.join("systemd").join(unit)).map_err(|err| err.to_string())?;
         let path = layout.units.join(unit);
+        if is_mask(&path) {
+            continue;
+        }
         if !crate::feed_keys::root_owned_source(&path)
             || fs::read(&path).ok().as_deref() != Some(&bytes)
         {
@@ -446,6 +462,10 @@ fn apply_layout(
         }
     }
     run("/bin/systemctl", &["daemon-reload".into()])
+}
+
+fn is_mask(path: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|target| target == Path::new("/dev/null"))
 }
 
 pub fn start(manifest: &Manifest) -> Result<(), String> {
@@ -469,6 +489,9 @@ pub fn stop(id: &str) -> Result<(), String> {
         return Ok(());
     }
     for unit in [MANAGER, SMBD, "onekvm-userdata-runtime@samba.service"] {
+        if is_mask(&Path::new(paths::RUNTIME_UNIT_ROOT).join(unit)) && !crate::sandbox::is_active(unit) {
+            continue;
+        }
         crate::sandbox::unit_action("stop", unit)?;
         if crate::sandbox::is_failed(unit) {
             crate::sandbox::unit_action("reset-failed", unit)?;
@@ -512,7 +535,10 @@ pub(crate) fn clear_layout(
     run: impl Fn(&str, &[String]) -> Result<(), String>,
 ) -> Result<(), String> {
     for unit in [MANAGER, SMBD] {
-        remove_owned_path(&layout.units.join(unit))?;
+        let path = layout.units.join(unit);
+        if !is_mask(&path) {
+            remove_owned_path(&path)?;
+        }
         remove_owned_path(&layout.units.join(format!("{unit}.d")))?;
     }
     for path in [&layout.volatile, &layout.state, &layout.payload] {
@@ -800,6 +826,8 @@ mod tests {
             .unwrap()
             .drift
             .is_some());
+        assert!(check_removal("", &dir.0, &layout).unwrap().unwrap().drift.unwrap()
+            .contains("no active opkg record"));
 
         let unit = layout.units.join(MANAGER);
         sys::atomic_write(&unit, b"old generated unit", 0o644).unwrap();
@@ -836,7 +864,7 @@ mod tests {
             volatile: dir.0.join("run"),
             units: dir.0.join("units"),
         };
-        for failed in [true, false] {
+        for (failed, masked) in [(true, false), (false, false), (false, true)] {
             let runtime = inspect(&fixture(&dir.0, None, None)).unwrap();
             for (relative, mode) in FILES {
                 let path = layout.payload.join(relative);
@@ -848,7 +876,17 @@ mod tests {
                 fs::write(&path, data(relative)).unwrap();
                 fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
             }
-            let result = apply_layout(&layout, &runtime, |command, _| {
+            let manager = layout.units.join(MANAGER);
+            if masked {
+                fs::create_dir_all(&layout.units).unwrap();
+                std::os::unix::fs::symlink("/dev/null", &manager).unwrap();
+            }
+            let commands = std::cell::RefCell::new(Vec::new());
+            let result = apply_layout(&layout, &runtime, |command, arguments| {
+                commands.borrow_mut().push(command.to_owned());
+                if command.ends_with("groupadd") {
+                    assert_eq!(arguments, ["--system", "--force", "onekvm-samba"]);
+                }
                 if command.ends_with("-tmpfiles") {
                     fs::create_dir(&layout.state).unwrap();
                     fs::create_dir(&layout.volatile).unwrap();
@@ -859,13 +897,19 @@ mod tests {
                 }
                 Ok(())
             });
+            assert_eq!(*commands.borrow(), ["/usr/sbin/groupadd", "/usr/bin/systemd-tmpfiles", "/bin/systemctl"]);
             assert_eq!(result.is_err(), failed, "{result:?}");
-            assert!(layout.units.join(MANAGER).exists(), "{result:?}");
+            assert!(manager.exists(), "{result:?}");
+            assert_eq!(is_mask(&manager), masked);
             assert!(layout.units.join(SMBD).exists());
             if !failed {
                 fs::write(&layout.record, serde_json::to_vec(&runtime).unwrap()).unwrap();
             }
             clear_layout(&layout, |_, _| Ok(())).unwrap();
+            if masked {
+                assert!(is_mask(&manager));
+                fs::remove_file(&manager).unwrap();
+            }
             for path in [
                 &layout.payload,
                 &layout.state,

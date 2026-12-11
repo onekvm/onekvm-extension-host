@@ -1,13 +1,13 @@
 //! Recoverable transactions for one extension's payload, data and package state.
-//! Shared platform dependencies retain their own opkg state; they are not
-//! silently downgraded when an extension is rolled back.
+//! Rollback removes newly installed dependencies that have no remaining users.
 use crate::{
+    control,
     paths, privileged_runtime,
     state::{self, PluginState},
     sys,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -53,6 +53,8 @@ pub struct Snapshot {
     full_status: Option<String>,
     #[serde(default)]
     privileged: bool,
+    #[serde(default)]
+    install_candidates: BTreeSet<String>,
 }
 
 fn package_name(paragraph: &str) -> &str {
@@ -61,6 +63,60 @@ fn package_name(paragraph: &str) -> &str {
         .find_map(|line| line.strip_prefix("Package: "))
         .unwrap_or_default()
         .trim()
+}
+
+fn present_packages(status: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut packages = BTreeMap::new();
+    for stanza in status.split("\n\n").filter(|part| !part.trim().is_empty()) {
+        let fields = control::parse_control(stanza.as_bytes())?;
+        if fields.get("Status").is_some_and(|state| {
+            !matches!(state.split_whitespace().last(), Some("not-installed" | "config-files"))
+        }) {
+            let name = fields.get("Package").ok_or("missing package name in rollback status")?;
+            packages.insert(name.clone(), fields);
+        }
+    }
+    Ok(packages)
+}
+
+fn dependency_parts(expression: &str) -> (&str, &str, &str) {
+    let mut parts = expression.trim().split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+        .filter(|part| !part.is_empty());
+    (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default())
+}
+
+fn unused_dependencies(status: &str, candidates: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+    let packages = present_packages(status)?;
+    let mut providers = BTreeMap::<&str, BTreeSet<(&str, &str)>>::new();
+    for (name, fields) in &packages {
+        let version = fields.get("Version").map_or("", String::as_str);
+        providers.entry(name).or_default().insert((name, version));
+        if let Some(provides) = fields.get("Provides") {
+            for (alias, _, version) in provides.split(',').map(dependency_parts) {
+                providers.entry(alias).or_default().insert((name, version));
+            }
+        }
+    }
+    let mut unused: BTreeSet<_> = candidates.iter().filter(|name| packages.contains_key(*name)).cloned().collect();
+    let mut queue: Vec<_> = packages.keys().filter(|name| !unused.contains(*name)).map(String::as_str).collect();
+    while let Some(name) = queue.pop() {
+        let fields = &packages[name];
+        for expression in ["Depends", "Pre-Depends"].iter().filter_map(|key| fields.get(*key))
+            .flat_map(|value| value.split(','))
+        {
+            let mut matches = expression.split('|').map(dependency_parts).flat_map(|(name, compare, required)| {
+                providers.get(name).into_iter().flatten().filter(move |(_, version)| {
+                    compare.is_empty() || (!version.is_empty() && control::version_matches(version, compare, required))
+                })
+            }).peekable();
+            let Some(&&(provider, _)) = matches.peek() else { continue };
+            if matches.all(|(provider, _)| unused.contains(*provider)) {
+                unused.remove(provider);
+                queue.push(provider);
+            }
+        }
+    }
+    Ok(unused)
 }
 
 fn owned_packages(status: &str, id: &str, layout: &Layout) -> BTreeSet<String> {
@@ -142,14 +198,14 @@ impl Snapshot {
     }
     /// Persist original state before disabling, so interruption during quiesce
     /// can be recovered without requiring a complete payload snapshot.
-    pub fn begin(id: &str, privileged: bool) -> Result<Self, String> {
+    pub fn begin(id: &str, privileged: bool, candidates: BTreeSet<String>) -> Result<Self, String> {
         if !paths::valid_id(id) {
             return Err("invalid transaction extension id".into());
         }
-        Self::begin_at(id, privileged, Layout::default(), state::read_state(id)?, paths::state_path(id).exists())
+        Self::begin_at(id, privileged, Layout::default(), state::read_state(id)?, paths::state_path(id).exists(), candidates)
     }
 
-    fn begin_at(id: &str, privileged: bool, layout: Layout, state: PluginState, state_exists: bool) -> Result<Self, String> {
+    fn begin_at(id: &str, privileged: bool, layout: Layout, state: PluginState, state_exists: bool, candidates: BTreeSet<String>) -> Result<Self, String> {
         if layout.root.join(id).exists() {
             return Err(format!("unfinished extension transaction: {id}"));
         }
@@ -163,6 +219,10 @@ impl Snapshot {
             .filter(|part| packages.contains(package_name(part)))
             .collect::<Vec<_>>()
             .join("\n\n");
+        let before: BTreeSet<_> = full_status.split("\n\n").map(package_name).collect();
+        let install_candidates = candidates.into_iter()
+            .filter(|name| !before.contains(name.as_str()) && !packages.contains(name))
+            .collect();
         let snapshot = Self {
             layout,
             id: id.into(),
@@ -173,6 +233,7 @@ impl Snapshot {
             status,
             full_status: Some(full_status),
             privileged,
+            install_candidates,
         };
         if let Err(error) = snapshot.save() {
             let _ = crate::install::remove_extension_tree(&snapshot.directory());
@@ -180,6 +241,7 @@ impl Snapshot {
         }
         Ok(snapshot)
     }
+
     /// Must be called after all extension processes have stopped.
     pub fn capture(&mut self) -> Result<(), String> {
         if !has_payload_access() {
@@ -266,6 +328,7 @@ impl Snapshot {
         }
         if self.prepared {
             self.restore_payload()?;
+            self.remove_new_dependencies()?;
         }
         let current = match state::read_state(&self.id) {
             Ok(state) => state,
@@ -293,6 +356,53 @@ impl Snapshot {
         }
         crate::contributions::changed()?;
         self.commit()
+    }
+
+    fn remove_new_dependencies(&self) -> Result<(), String> {
+        self.remove_new_dependencies_with(|directory, packages| {
+            let config = directory.join("rollback-opkg.conf");
+            let lists = directory.join("empty-lists");
+            fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
+            crate::package_policy::offline_config(&config, &lists, directory)?;
+            crate::install::log_install_message(&format!("Removing {} newly installed dependencies", packages.len()));
+            let config = config.to_str().ok_or("invalid rollback configuration path")?;
+            let mut arguments = vec!["--conf", config, "--no-install-recommends", "remove"];
+            arguments.extend(packages.iter().map(String::as_str));
+            sys::opkg(&arguments)
+        })
+    }
+
+    fn remove_new_dependencies_with(&self, remove: impl FnOnce(&Path, &BTreeSet<String>) -> Result<(), String>) -> Result<(), String> {
+        if self.install_candidates.is_empty() {
+            return Ok(());
+        }
+        let status = fs::read_to_string(&self.layout.status).map_err(|e| e.to_string())?;
+        let packages = unused_dependencies(&status, &self.install_candidates)?;
+        if packages.is_empty() {
+            return Ok(());
+        }
+        for name in &packages {
+            crate::ipk::validate_dep_name(name)?;
+        }
+        remove(&self.directory(), &packages)?;
+
+        // opkg can succeed without changing state when a record no longer
+        // participates in its solver. Keep the journal in that case.
+        let current = fs::read_to_string(&self.layout.status).map_err(|e| e.to_string())?;
+        let installed = present_packages(&current)?;
+        if packages.iter().any(|name| installed.contains_key(name)) {
+            return Err("some newly installed dependencies could not be removed".into());
+        }
+        if let Some(original) = &self.full_status {
+            let records = |status: &str| -> BTreeSet<String> {
+                status.split("\n\n").map(str::trim).filter(|part| !part.is_empty())
+                    .map(str::to_owned).collect()
+            };
+            if records(&current) == records(original) {
+                sys::atomic_write(&self.layout.status, original.as_bytes(), 0o644)?;
+            }
+        }
+        Ok(())
     }
     fn restore_payload(&self) -> Result<(), String> {
         if !has_payload_access() {
@@ -570,6 +680,55 @@ pub fn recover_all(restart: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn support_cleanup_respects_the_remaining_dependency_closure() {
+        let record = |name: &str, relationships: &str| {
+            format!("Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n{relationships}\n")
+        };
+        let status = [
+            record("restored-frontend", "Depends: migrated-api (>= 2), optional | existing\n"),
+            record("existing", ""),
+            record("provider", "Provides: migrated-api (= 2)\nPre-Depends: provider-lib\n"),
+            record("old-provider", "Provides: migrated-api (= 1)\n"),
+            record("provider-lib", ""),
+            record("optional", ""),
+            record("unused-service", "Depends: unused-library\n"),
+            record("unused-library", ""),
+            "Package: pending\nVersion: 1\nArchitecture: all\nStatus: install prefer not-installed\n\n".into(),
+        ].concat();
+        let candidates = ["provider", "old-provider", "provider-lib", "optional", "unused-service", "unused-library", "pending"]
+            .map(str::to_string).into_iter().collect();
+        let expected = ["old-provider", "optional", "unused-service", "unused-library"]
+            .map(str::to_string).into_iter().collect();
+        assert_eq!(unused_dependencies(&status, &candidates).unwrap(), expected);
+    }
+
+    #[test]
+    fn support_cleanup_uses_the_persisted_install_plan_and_checks_opkg_result() {
+        let root = std::env::temp_dir().join(format!("onekvm-support-rollback-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let layout = Layout {
+            root: root.join("transactions"), status: root.join("status"), ..Layout::default()
+        };
+        let row = |name: &str| format!("Package: {name}\nVersion: 1\nArchitecture: all\nStatus: install ok installed\n\n");
+        let original = format!("{}{}", row("z-base"), row("a-base"));
+        fs::write(&layout.status, &original).unwrap();
+        let candidates = ["z-base", "new-dep", privileged_runtime::PACKAGE].map(str::to_owned).into();
+        let snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), false, candidates).unwrap();
+        let mut recovered: Snapshot = serde_json::from_slice(&fs::read(snapshot.directory().join("journal.json")).unwrap()).unwrap();
+        recovered.layout = layout.clone();
+        fs::write(&layout.status, format!("{original}{}", row("new-dep"))).unwrap();
+        assert!(recovered.remove_new_dependencies_with(|_, _| Ok(())).unwrap_err().contains("could not be removed"));
+        recovered.remove_new_dependencies_with(|_, packages| {
+            assert_eq!(packages, &BTreeSet::from(["new-dep".into()]));
+            fs::write(&layout.status, format!("{}{}", row("a-base"), row("z-base"))).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read_to_string(&layout.status).unwrap(), original);
+        recovered.remove_new_dependencies_with(|_, _| panic!("package was already removed")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn payload_operations_remain_exclusive_until_the_owner_releases_its_file() {
         let root =
@@ -587,6 +746,7 @@ mod tests {
             status: String::new(),
             full_status: None,
             privileged: false,
+            install_candidates: BTreeSet::new(),
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         let first = snapshot.payload_lock().unwrap();
@@ -631,7 +791,7 @@ mod tests {
         ] {
             sys::atomic_write(&path, contents, mode).unwrap();
         }
-        let mut snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), true).unwrap();
+        let mut snapshot = Snapshot::begin_at("samba", true, layout.clone(), PluginState::default(), true, BTreeSet::new()).unwrap();
         assert!(snapshot.packages.contains(runtime));
         snapshot.capture_local().unwrap();
 
@@ -701,6 +861,7 @@ mod tests {
             status: original.into(),
             full_status: Some(full_status.clone()),
             privileged: false,
+            install_candidates: BTreeSet::new(),
         };
         fs::create_dir_all(snapshot.directory()).unwrap();
         snapshot.capture_local().unwrap();

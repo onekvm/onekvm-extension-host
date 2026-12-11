@@ -90,6 +90,19 @@ fn package_fields_from_databases(
 }
 
 /// Compare opkg/Debian versions, including epoch, numeric runs and package revision.
+pub fn version_matches(version: &str, compare: &str, required: &str) -> bool {
+    let ordering = compare_versions(version, required);
+    match compare {
+        "" => true,
+        "=" => ordering.is_eq(),
+        ">=" => !ordering.is_lt(),
+        "<=" => !ordering.is_gt(),
+        ">" | ">>" => ordering.is_gt(),
+        "<" | "<<" => ordering.is_lt(),
+        _ => false,
+    }
+}
+
 pub fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     fn parts(value: &str) -> (&str, &str, &str) {
         let (epoch, rest) = value.split_once(':').unwrap_or(("0", value));

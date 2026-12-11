@@ -842,6 +842,7 @@ fn marketplace_fingerprint() -> Result<String, String> {
     }
 
     let mut hash = Sha256::new();
+    fingerprint_path(&mut hash, Path::new(crate::package_policy::STATUS))?;
     fingerprint_path(&mut hash, Path::new(paths::APPS_ROOT))?;
     if let Ok(mut entries) = fs::read_dir(paths::APPS_ROOT) {
         let mut names = Vec::new();
@@ -1205,6 +1206,9 @@ fn read_candidates() -> Result<(Vec<ReconcileCandidate>, Vec<String>), String> {
         }
         let id = name.trim_end_matches(".json");
         if !paths::valid_id(id) {
+            continue;
+        }
+        if !crate::package_policy::extension_installed(id)? {
             continue;
         }
         match read_state(id) {

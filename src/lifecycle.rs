@@ -122,6 +122,9 @@ pub fn list() -> Result<String, String> {
             continue;
         }
         let versions = installed_versions(&id)?;
+        if versions.is_empty() {
+            continue;
+        }
         let state = read_state(&id)?;
         output.push_str(&format!(
             "{id}\t{}\t{}\t{}\n",
@@ -136,6 +139,9 @@ pub fn list() -> Result<String, String> {
 pub fn status(id: &str) -> Result<Value, String> {
     if !paths::valid_id(id) {
         return Err(format!("invalid extension id {id:?}"));
+    }
+    if !crate::package_policy::extension_installed(id)? {
+        return Ok(serde_json::json!({ "id": id, "active_version": null, "enabled": false, "running": false }));
     }
     let state = read_state(id)?;
     let running = if state.active_version.is_empty() {
@@ -184,7 +190,7 @@ pub fn activate(id: &str, version: &str) -> Result<(), String> {
         if state.active_version == extension.manifest.version {
             return Ok(());
         }
-        let mut snapshot = crate::transaction::Snapshot::begin(id, extension.manifest.privileged_runtime.is_some())?;
+        let mut snapshot = crate::transaction::Snapshot::begin(id, extension.manifest.privileged_runtime.is_some(), Default::default())?;
         let result = (|| {
             disable_unlocked(id)?;
             host::stop_extension_runtime(id)?;

@@ -98,9 +98,13 @@ includes declared `permissions` and `kernel_modules`. `package_dependencies`
 contains the owning installed package's direct `Depends` entries, preserving
 version constraints; it is `null` when package metadata is unavailable or belongs
 to a different active plugin version, and an empty array when no dependencies
-are declared. Plugin payloads persist across A/B OS slot switches. If the current
-slot has no matching package record, dependencies are read from another slot's
-record only when its extension version matches the active plugin. Validated
+are declared. Plugin payloads persist across A/B OS slot switches. A plugin needs
+an installed package record in the current slot to appear in the installed list
+or start. Use `onekvm-extension remove <id>` to clean up a leftover payload
+after a direct RAUC upgrade, or reinstall the package for the new slot. Removal
+keeps settings, user data and the dedicated account. If the current slot has no
+matching version metadata, dependencies are read from another slot's record only
+when its extension version matches the active plugin. Validated
 records are retained per package and extension version under
 `/data/pkg-state/extensions`, so subsequent OS updates preserve the dependency
 information. The current slot takes precedence, including records with no
@@ -283,7 +287,10 @@ only the allowed root-owned files at their fixed paths and modes, with no
 maintenance scripts, special mode bits or links. It matches sysusers and
 tmpfiles against the exact permitted group and directory declarations. For
 systemd it checks the two filenames and file digests. The release review covers
-unit directives such as ExecStart, User and CapabilityBoundingSet.
+unit directives such as ExecStart, User and CapabilityBoundingSet. The host
+applies the fixed group declaration with Shadow's `groupadd` and the fixed
+directory declarations with `systemd-tmpfiles`. An administrator's systemd mask
+remains in force during install and removal.
 
 Disabling Samba stops both units and releases gateway mounts. Removing it also
 deletes its manager payload, generated units and private Samba databases and
