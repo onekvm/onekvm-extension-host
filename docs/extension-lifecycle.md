@@ -67,6 +67,12 @@ activation, a resident-process check, and the declared bounded `exec`
 healthcheck. Health checks run through the plugin sandbox, not as arbitrary root
 commands. A disabled plugin is installed without starting it.
 
+For a plugin with a standalone entrypoint, the effective `service_enabled`
+setting can keep the service off while the plugin is enabled. In that case
+the manager still runs the configured health check, skips the process check,
+and reports the service as stopped. Controllers, privileged runtimes and
+external service units retain their usual startup checks.
+
 New installations can pass `enable_after_install` to the marketplace method, or
 `--enable-after-install=true|false` to the install CLI commands. The web installer
 defaults this choice to enabled for regular plugins. An explicit false installs

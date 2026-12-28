@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::catalog::extension_running;
 use crate::host;
-use crate::manifest::{installed_versions, load_installed, Manifest};
+use crate::manifest::{installed_versions, load_installed, Installed, Manifest};
 use crate::memory;
 use crate::paths;
 use crate::ports;
@@ -167,15 +167,39 @@ pub fn validate(id: &str, version: &str) -> Result<String, String> {
     ))
 }
 
+// Keep the install check in sync with start_legacy. Enabling a plugin
+// need not start its optional service. Its exec health check still runs.
+fn entrypoint_service_disabled(extension: &Installed, state: &PluginState) -> Result<bool, String> {
+    let manifest = &extension.manifest;
+    if manifest.entrypoint.is_empty()
+        || manifest.controller.is_some()
+        || manifest.privileged_runtime.is_some()
+        || manifest
+            .services
+            .iter()
+            .any(|service| !service.unit.is_empty())
+        || !manifest
+            .settings_schema
+            .properties
+            .contains_key("service_enabled")
+    {
+        return Ok(false);
+    }
+    let settings = settings::settings_for_state(extension, state)?;
+    Ok(!settings::service_enabled(&settings))
+}
+
 pub fn check_started(id: &str) -> Result<(), String> {
     let state = read_state(id)?;
     let extension = load_installed(id, &state.active_version)?;
     if !state.enabled || extension.manifest.is_environment() {
         return Ok(());
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    if !extension_running(id, &extension.manifest, state.enabled) {
-        return Err(format!("extension {id} failed its startup health check"));
+    if !entrypoint_service_disabled(&extension, &state)? {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if !extension_running(id, &extension.manifest, state.enabled) {
+            return Err(format!("extension {id} failed its startup health check"));
+        }
     }
     crate::dbus_client::health(id, state.revision)
 }
@@ -688,8 +712,57 @@ pub fn restore() -> Result<(), String> {
 
 #[cfg(test)]
 mod configure_input_tests {
-    use super::{read_configure_request, service_start_settings};
+    use super::{entrypoint_service_disabled, read_configure_request, service_start_settings};
     use serde_json::Value;
+
+    #[test]
+    fn startup_requires_a_process_only_for_an_active_entrypoint_service() {
+        let mut extension = crate::manifest::Installed {
+            manifest: serde_json::from_value(serde_json::json!({
+                "id": "rustdesk", "version": "1.0.0", "entrypoint": "bin/server",
+                "services": [{"id": "server"}],
+                "settings_schema": {"properties": {
+                    "service_enabled": {"type": "boolean", "default": false}
+                }}
+            })).unwrap(),
+            root: std::path::PathBuf::new(),
+        };
+        let mut state = crate::state::PluginState {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(entrypoint_service_disabled(&extension, &state).unwrap());
+        state.settings.insert("service_enabled".into(), Value::Bool(true));
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+        state.settings.insert("service_enabled".into(), Value::Null);
+        assert!(entrypoint_service_disabled(&extension, &state).is_err());
+
+        let manifest = &mut extension.manifest;
+        let field = manifest.settings_schema.properties.get_mut("service_enabled").unwrap();
+        field.default = Some(Value::Bool(true));
+        state.settings.clear();
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+        state.settings.insert("service_enabled".into(), Value::Bool(false));
+        assert!(entrypoint_service_disabled(&extension, &state).unwrap());
+
+        extension.manifest.services[0].unit = "external.service".into();
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+        extension.manifest.services[0].unit.clear();
+        extension.manifest.privileged_runtime = Some("runtime".into());
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+        extension.manifest.privileged_runtime = None;
+        extension.manifest.controller = Some(crate::manifest::ControllerSpec {
+            runtime: "native".into(),
+            entrypoint: "bin/controller".into(),
+            arguments: Vec::new(),
+            timeout_seconds: 5,
+        });
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+        extension.manifest.controller = None;
+        extension.manifest.settings_schema.properties.clear();
+        state.settings.clear();
+        assert!(!entrypoint_service_disabled(&extension, &state).unwrap());
+    }
 
     #[test]
     fn starting_entrypoint_service_preserves_saved_credentials_and_endpoint() {
