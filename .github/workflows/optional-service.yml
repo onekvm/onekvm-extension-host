@@ -1,0 +1,41 @@
+name: Optional service startup
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/optional-service.yml
+      - Cargo.*
+      - build.rs
+      - native/**
+      - src/**
+      - oe-recipes/**
+      - tests/oe-x86-optional-service.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optional-service-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libsystemd-dev
+      - name: Test extension host
+        run: cargo test --locked -- --test-threads=1
+
+  install:
+    needs: host
+    uses: onekvm/onekvm-actions/.github/workflows/oe-x86-integration.yml@v0.2-preview
+    with:
+      mode: extension
+      recipes: onekvm-extension-host onekvm-extension-rustdesk
+      test_command: bash ../onekvm-extension-host/tests/oe-x86-optional-service.sh
