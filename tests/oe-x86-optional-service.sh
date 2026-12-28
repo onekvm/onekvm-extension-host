@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the freshly built manager CLI with the image's D-Bus service.
+# Exercise both the manager CLI and the D-Bus service from the same IPK.
 # RustDesk stays idle throughout the test. No streaming client is needed.
 set -euo pipefail
 : "${ONEKVM_PREBUILT_IPK_DIR:?The prebuilt x86 guest and its metadata are required}"
@@ -63,7 +63,22 @@ start_qemu "$disk" "$prefix.qemuboot.conf" "$results_dir/qemu.log"
 wait_for_healthy_slot
 kill -0 "$feed_pid"
 install_test_feed_trust
+
+# The prebuilt image may predate the manager's D-Bus methods. Bind only
+# inside this disposable guest, then verify the running host before installing.
+stage=host
 copy_to_guest /run/manager "$work/manager"
+guest 'set -eu
+    mount --bind /run/manager /usr/bin/onekvm-extension-host
+    unit=onekvm-extension-host.service
+    systemctl restart "$unit"
+    pid=$(systemctl show -p MainPID --value "$unit")
+    test "$pid" -gt 1
+    sha256sum "/proc/$pid/exe"' >"$results_dir/host.sha256"
+if [[ $(cut -d " " -f 1 "$results_dir/host.sha256") != $(sha256sum "$work/manager" | cut -d " " -f 1) ]]; then
+    echo "The running extension host does not match the candidate IPK" >&2
+    exit 1
+fi
 
 stage=install
 guest 'set -eu
