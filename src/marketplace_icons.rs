@@ -25,22 +25,25 @@ const TYPES: &[(&str, &str)] = &[
 ];
 
 /// Stores a `data:image/...;base64,` icon and returns its file name.
-pub fn store(root: &Path, data_url: &str) -> Option<String> {
-    let rest = data_url.strip_prefix("data:")?;
-    let (mime, encoded) = rest.split_once(";base64,")?;
-    let (extension, _) = TYPES.iter().find(|(_, known)| *known == mime)?;
-    let bytes = crate::feed::decode_base64(encoded).ok()?;
+pub fn store(root: &Path, data_url: &str) -> Result<String, String> {
+    let rest = data_url.strip_prefix("data:").ok_or("invalid icon URL")?;
+    let (mime, encoded) = rest.split_once(";base64,").ok_or("invalid icon encoding")?;
+    let (extension, _) = TYPES
+        .iter()
+        .find(|(_, known)| *known == mime)
+        .ok_or("unsupported icon type")?;
+    let bytes = crate::feed::decode_base64(encoded).map_err(|_| "invalid icon base64")?;
     if !icon_fits(mime, &bytes) {
-        return None;
+        return Err("invalid icon or size limit exceeded".into());
     }
     let digest = Sha256::digest(&bytes);
     let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let name = format!("{hash}.{extension}");
     let path = root.join(&name);
     if !path.is_file() {
-        crate::sys::atomic_write(&path, &bytes, 0o644).ok()?;
+        crate::sys::atomic_write(&path, &bytes, 0o644)?;
     }
-    Some(name)
+    Ok(name)
 }
 
 /// The file name behind an icon URL from the marketplace list.
@@ -144,14 +147,14 @@ mod tests {
         let name = store(&root, svg).expect("stored");
         assert!(name.ends_with(".svg"));
         assert_eq!(fs::read(root.join(&name)).unwrap(), b"<svg/>");
-        assert_eq!(store(&root, svg).as_deref(), Some(name.as_str()));
+        assert_eq!(store(&root, svg).as_deref(), Ok(name.as_str()));
         assert_eq!(data_url(&root, &name).as_deref(), Some(svg));
         assert_eq!(
             name_from_url(&format!("{URL_PREFIX}{name}")),
             Some(name.as_str())
         );
-        assert!(store(&root, "data:text/html;base64,PHN2Zy8+").is_none());
-        assert!(store(&root, "data:image/png;base64,").is_none());
+        assert!(store(&root, "data:text/html;base64,PHN2Zy8+").is_err());
+        assert!(store(&root, "data:image/png;base64,").is_err());
         assert!(name_from_url("/api/extension-icons/../secret.png").is_none());
 
         let png = store(&root, &png_data_url(16, 16)).expect("png");

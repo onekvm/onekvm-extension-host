@@ -494,7 +494,8 @@ fn marketplace_package_name(request: Option<&Value>) -> Result<String, String> {
     Err("package or id is required".into())
 }
 
-const MARKETPLACE_CACHE_VERSION: i32 = 8;
+// Also discard v9 snapshots produced by read-only marketplace builds.
+const MARKETPLACE_CACHE_VERSION: i32 = 10;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MarketplaceDiskCache {
@@ -523,19 +524,12 @@ fn marketplace_list_packages(
         None
     };
     let icons = Path::new(paths::MARKETPLACE_ICONS);
-    let mut result = if let Ok(fingerprint) = marketplace_fingerprint() {
-        if let Some(cached) = read_marketplace_cache(&fingerprint)
-            .filter(|cached| marketplace_icons_present(icons, cached))
-        {
-            cached
-        } else {
-            let built = build_marketplace_list_packages(icons, log)?;
-            let _ = write_marketplace_cache(&fingerprint, &built);
-            built
-        }
-    } else {
-        build_marketplace_list_packages(icons, log)?
-    };
+    let mut result = cached_marketplace_list(
+        &paths::cache_path(paths::MARKETPLACE_CACHE),
+        icons,
+        marketplace_fingerprint().ok().as_deref(),
+        |cacheable| build_marketplace_list_packages(icons, log, cacheable),
+    )?;
     if !icon_urls {
         inline_marketplace_icons(icons, &mut result);
     }
@@ -613,9 +607,25 @@ fn inline_marketplace_icons(icons: &Path, list: &mut Value) {
     }
 }
 
+// Keep the list usable on a transient write failure, but retry on the next load.
+fn marketplace_icon_url(icons: &Path, id: &str, data: &str, cacheable: &mut bool) -> String {
+    if data.is_empty() {
+        return String::new();
+    }
+    match crate::marketplace_icons::store(icons, data) {
+        Ok(name) => format!("{}{name}", crate::marketplace_icons::URL_PREFIX),
+        Err(error) => {
+            eprintln!("Cannot cache marketplace icon for {id}: {error}");
+            *cacheable = false;
+            String::new()
+        }
+    }
+}
+
 fn build_marketplace_list_packages(
     icons: &Path,
     log: Option<&crate::catalog_load::CommandLog>,
+    cacheable: &mut bool,
 ) -> Result<Value, String> {
     use crate::manifest::{installed_versions, load_installed, PageIcon};
     use std::collections::BTreeSet;
@@ -624,15 +634,15 @@ fn build_marketplace_list_packages(
     let mut seen = BTreeSet::new();
     let mut packages = Vec::new();
 
-    let push_manifest = |packages: &mut Vec<Value>,
-                         seen: &mut BTreeSet<String>,
-                         id: String,
-                         manifest: &crate::manifest::Manifest,
-                         installed: bool,
-                         package_version: &str,
-                         icon_data_url: String,
-                         size_bytes: u64,
-                         installed_size_bytes: u64| {
+    let mut push_manifest = |packages: &mut Vec<Value>,
+                             seen: &mut BTreeSet<String>,
+                             id: String,
+                             manifest: &crate::manifest::Manifest,
+                             installed: bool,
+                             package_version: &str,
+                             icon_data_url: String,
+                             size_bytes: u64,
+                             installed_size_bytes: u64| {
         if id == "plugin-marketplace" || id == "plugin-market" || !seen.insert(id.clone()) {
             return;
         }
@@ -657,13 +667,7 @@ fn build_marketplace_list_packages(
             .icon
             .clone()
             .or_else(|| manifest.page.as_ref().and_then(|page| page.icon.clone()));
-        let icon_url = if icon_data_url.is_empty() {
-            String::new()
-        } else {
-            crate::marketplace_icons::store(icons, &icon_data_url)
-                .map(|name| format!("{}{name}", crate::marketplace_icons::URL_PREFIX))
-                .unwrap_or_default()
-        };
+        let icon_url = marketplace_icon_url(icons, &id, &icon_data_url, cacheable);
         let mut icon_value = match icon {
             Some(PageIcon { source, name, path }) => {
                 let mut value = json!({ "source": source });
@@ -922,8 +926,28 @@ fn marketplace_fingerprint() -> Result<String, String> {
         .collect())
 }
 
-fn read_marketplace_cache(fingerprint: &str) -> Option<Value> {
-    let data = fs::read(paths::cache_path(paths::MARKETPLACE_CACHE)).ok()?;
+fn cached_marketplace_list(
+    path: &Path,
+    icons: &Path,
+    fingerprint: Option<&str>,
+    build: impl FnOnce(&mut bool) -> Result<Value, String>,
+) -> Result<Value, String> {
+    if let Some(cached) = fingerprint
+        .and_then(|key| read_marketplace_cache(path, key))
+        .filter(|cached| marketplace_icons_present(icons, cached))
+    {
+        return Ok(cached);
+    }
+    let mut cacheable = true;
+    let built = build(&mut cacheable)?;
+    if let Some(key) = fingerprint.filter(|_| cacheable) {
+        let _ = write_marketplace_cache(path, key, &built);
+    }
+    Ok(built)
+}
+
+fn read_marketplace_cache(path: &Path, fingerprint: &str) -> Option<Value> {
+    let data = fs::read(path).ok()?;
     let cache: MarketplaceDiskCache = serde_json::from_slice(&data).ok()?;
     if cache.version != MARKETPLACE_CACHE_VERSION || cache.fingerprint != fingerprint {
         return None;
@@ -934,7 +958,7 @@ fn read_marketplace_cache(fingerprint: &str) -> Option<Value> {
     Some(cache.packages)
 }
 
-fn write_marketplace_cache(fingerprint: &str, packages: &Value) -> Result<(), String> {
+fn write_marketplace_cache(path: &Path, fingerprint: &str, packages: &Value) -> Result<(), String> {
     let payload = serde_json::to_vec(&MarketplaceDiskCache {
         version: MARKETPLACE_CACHE_VERSION,
         fingerprint: fingerprint.to_owned(),
@@ -943,7 +967,7 @@ fn write_marketplace_cache(fingerprint: &str, packages: &Value) -> Result<(), St
     .map_err(|e| e.to_string())?;
     let mut payload = payload;
     payload.push(b'\n');
-    sys::atomic_write(&paths::cache_path(paths::MARKETPLACE_CACHE), &payload, 0o600)
+    sys::atomic_write(path, &payload, 0o600)
 }
 
 fn installed_custom_icon_data_url(manifest: &Manifest) -> String {
@@ -2171,6 +2195,53 @@ mod tests {
             || record("prepare"), || record("start"), || record("cleanup"),
         ).unwrap();
         assert_eq!(*actions.borrow(), ["prepare", "start"]);
+    }
+
+    #[test]
+    fn marketplace_retries_failed_icons_without_writing_userdata() {
+        assert_eq!(
+            paths::MARKETPLACE_ICONS,
+            "/run/onekvm/plugin-marketplace-icons"
+        );
+        let root = std::env::temp_dir().join(format!("onekvm-icon-retry-{}", std::process::id()));
+        let run = root.join("run/onekvm");
+        fs::create_dir_all(&run).unwrap();
+        // A regular file makes both paths unwritable even when tested as root.
+        fs::write(root.join("data"), b"readonly").unwrap();
+        let icons = root.join(paths::MARKETPLACE_ICONS.trim_start_matches('/'));
+        let path = run.join("catalog");
+        fs::write(&icons, b"blocked").unwrap();
+        let load = |cacheable: &mut bool| {
+            let url = marketplace_icon_url(
+                &icons,
+                "demo",
+                "data:image/svg+xml;base64,PHN2Zy8+",
+                cacheable,
+            );
+            Ok(json!({"packages": [{"icon_url": url}]}))
+        };
+        for version in [8, 9] {
+            let old = json!({
+                "version": version,
+                "fingerprint": "a",
+                "packages": {"packages": [{"icon_url": ""}]}
+            });
+            fs::write(&path, old.to_string()).unwrap();
+            assert!(read_marketplace_cache(&path, "a").is_none());
+        }
+        fs::remove_file(&path).unwrap();
+        let failed = cached_marketplace_list(&path, &icons, Some("a"), load).unwrap();
+        assert_eq!(failed["packages"][0]["icon_url"], "");
+        assert!(!path.exists());
+        fs::remove_file(&icons).unwrap();
+        let good = cached_marketplace_list(&path, &icons, Some("a"), load).unwrap();
+        assert_ne!(good["packages"][0]["icon_url"], "");
+        assert!(marketplace_icons_present(&icons, &good));
+        assert_eq!(read_marketplace_cache(&path, "a"), Some(good.clone()));
+        let hit = cached_marketplace_list(&path, &icons, Some("a"), |_| panic!("cache miss"));
+        assert_eq!(hit.unwrap(), good);
+        assert_eq!(fs::read(root.join("data")).unwrap(), b"readonly");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
