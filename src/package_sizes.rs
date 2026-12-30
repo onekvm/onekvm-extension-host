@@ -105,28 +105,60 @@ pub struct PackageIndex {
     installed: Vec<Package>,
 }
 
+// opkg creates a temporary directory even for print-architecture. Catalog
+// reads run after the feed update releases its userdata write lease.
+fn architecture_priorities(config: &str) -> Result<BTreeMap<String, i32>, String> {
+    let mut priorities = BTreeMap::new();
+    for (line_no, line) in config.lines().enumerate() {
+        let mut fields = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        if fields.next() != Some("arch") {
+            continue;
+        }
+        let invalid = || format!("invalid opkg architecture on line {}", line_no + 1);
+        let name = fields.next().ok_or_else(invalid)?;
+        // opkg_conf_parse_file defaults omitted priorities to 10.
+        let priority = fields
+            .next()
+            .unwrap_or("10")
+            .parse()
+            .map_err(|_| invalid())?;
+        priorities.insert(name.to_owned(), priority);
+    }
+    if priorities.is_empty() {
+        return Err("no accepted opkg architectures".into());
+    }
+    Ok(priorities)
+}
+
 impl PackageIndex {
     pub fn load(lists_root: &Path, lists: &[String]) -> Result<Self, String> {
-        let output = crate::sys::opkg_output(&["print-architecture"])?;
-        let architectures = String::from_utf8_lossy(&output)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                if parts.next()? != "arch" {
-                    return None;
-                }
-                Some((parts.next()?.to_owned(), parts.next()?.parse::<i32>().ok()?))
-            })
-            .collect::<BTreeMap<_, _>>();
-        if architectures.is_empty() {
-            return Err("opkg returned no accepted architectures".into());
-        }
+        Self::load_at(
+            lists_root,
+            lists,
+            Path::new("/etc/opkg/arch.conf"),
+            Path::new("/var/lib/opkg/status"),
+        )
+    }
+
+    fn load_at(
+        lists_root: &Path,
+        lists: &[String],
+        arch: &Path,
+        status: &Path,
+    ) -> Result<Self, String> {
+        let read = |path: &Path| {
+            fs::read_to_string(path).map_err(|err| format!("read {}: {err}", path.display()))
+        };
+        let architectures = architecture_priorities(&read(arch)?)?;
         let lists = lists
             .iter()
-            .filter_map(|list| fs::read_to_string(lists_root.join(list)).ok())
-            .collect::<Vec<_>>();
-        let status = fs::read_to_string("/var/lib/opkg/status").unwrap_or_default();
-        Ok(Self::from_controls(&lists, &status, &architectures))
+            .map(|list| read(&lists_root.join(list)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_controls(&lists, &read(status)?, &architectures))
     }
 
     fn from_controls(
@@ -252,6 +284,60 @@ impl PackageIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn architecture_config_preserves_opkg_priorities() {
+        let arch = architecture_priorities(
+            " # comment\narch all 1\narch any\n arch\triscv64_c906 21 # target\narch all 3\n",
+        )
+        .unwrap();
+        assert_eq!(arch["all"], 3);
+        assert_eq!(arch["any"], 10);
+        assert_eq!(arch["riscv64_c906"], 21);
+        for bad in ["", "# no arches", "arch", "arch all NaN"] {
+            assert!(architecture_priorities(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn readonly_index_load_selects_priority_then_version_and_reports_missing_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("onekvm-index-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let arch = root.join("arch.conf");
+        let status = root.join("status");
+        let list = root.join("extensions");
+        fs::write(&arch, "arch all 1\narch aarch64 36\n").unwrap();
+        fs::write(&status, package("lib", "Status: install ok installed")).unwrap();
+        let plugin = package("demo", "X-OneKVM-Extension-Manifest: test\nDepends: lib");
+        fs::write(
+            &list,
+            plugin.replace("aarch64", "all").replace("1-r0", "9-r0")
+                + &plugin
+                + &plugin.replace("1-r0", "2-r0")
+                + &plugin
+                    .replace("aarch64", "riscv64")
+                    .replace("demo", "other")
+                + &package("lib", ""),
+        )
+        .unwrap();
+        for path in [&arch, &status, &list] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let load = |name: &str| PackageIndex::load_at(&root, &[name.into()], &arch, &status);
+        let index = load("extensions").unwrap();
+        let entries = index.extensions().collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].field("Version"), "2-r0");
+        assert_eq!(index.sizes(entries[0]), (100, 300));
+        assert!(load("missing").err().unwrap().contains("missing"));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(arch.clone()).unwrap();
+        assert!(load("extensions").err().unwrap().contains("arch.conf"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn index(text: &str, status: &str) -> PackageIndex {
         PackageIndex::from_controls(

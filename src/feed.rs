@@ -102,27 +102,26 @@ pub struct AvailableExtension {
     pub installed_size_bytes: u64,
 }
 
-pub fn available_extensions() -> BTreeMap<String, AvailableExtension> {
+pub fn available_extensions() -> Result<BTreeMap<String, AvailableExtension>, String> {
     available_extensions_logged(None)
 }
 
 pub fn available_extensions_logged(
     log: Option<&crate::catalog_load::CommandLog>,
-) -> BTreeMap<String, AvailableExtension> {
-    let Ok(policy) = load_feed_policy(paths::TRUSTED_FEEDS) else {
-        return BTreeMap::new();
-    };
-    if validate_policy_freshness(&policy).is_err() {
-        if refresh_with_policy(false, log).is_err() {
-            return BTreeMap::new();
-        }
+) -> Result<BTreeMap<String, AvailableExtension>, String> {
+    let configs = paths::feed_config_paths();
+    if configs.is_empty() {
+        // All sources may have been disabled intentionally.
+        return Ok(BTreeMap::new());
     }
-    let Ok(index) = crate::package_sizes::PackageIndex::load(
+    let policy = load_feed_policy_at(paths::TRUSTED_FEEDS, &configs)?;
+    if validate_policy_freshness(&policy).is_err() {
+        refresh_with_policy(false, log)?;
+    }
+    let index = crate::package_sizes::PackageIndex::load(
         Path::new(paths::OPKG_LISTS),
         &policy.package_lists,
-    ) else {
-        return BTreeMap::new();
-    };
+    )?;
     let mut result: BTreeMap<String, AvailableExtension> = BTreeMap::new();
     for package in index.extensions() {
         let Ok(mut extension) = available_from_package_fields(&package.fields) else {
@@ -141,7 +140,7 @@ pub fn available_extensions_logged(
             }
         }
     }
-    result
+    Ok(result)
 }
 
 fn available_from_package_fields(
