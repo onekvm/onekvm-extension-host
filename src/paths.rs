@@ -35,7 +35,7 @@ pub const UPLOAD_ROOT: &str = "/var/tmp/onekvm/extension-uploads";
 pub const LEGACY_CONFIG: &str = "/var/lib/onekvm/extensions/config";
 pub const LEGACY_STATE: &str = "/var/lib/onekvm/extensions/state";
 /// Marketplace icons by content hash; Core serves them at `/api/extension-icons/`.
-pub const MARKETPLACE_ICONS: &str = "/data/onekvm/plugin-marketplace-icons";
+pub const MARKETPLACE_ICONS: &str = "/run/onekvm/plugin-marketplace-icons";
 pub const CATALOG_CACHE: &str = "plugin-catalog.json";
 pub const MARKETPLACE_CACHE: &str = "plugin-marketplace.json";
 pub const ONEKVM_CONFIG: &str = "/etc/onekvm/config.json";
