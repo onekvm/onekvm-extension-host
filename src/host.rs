@@ -528,8 +528,9 @@ fn marketplace_list_packages(
         &paths::cache_path(paths::MARKETPLACE_CACHE),
         icons,
         marketplace_fingerprint().ok().as_deref(),
+        refresh_error.is_none(),
         |cacheable| build_marketplace_list_packages(icons, log, cacheable),
-    )?;
+    );
     if !icon_urls {
         inline_marketplace_icons(icons, &mut result);
     }
@@ -630,7 +631,7 @@ fn build_marketplace_list_packages(
     use crate::manifest::{installed_versions, load_installed, PageIcon};
     use std::collections::BTreeSet;
 
-    let available = crate::feed::available_extensions_logged(log);
+    let available = crate::feed::available_extensions_logged(log)?;
     let mut seen = BTreeSet::new();
     let mut packages = Vec::new();
 
@@ -930,32 +931,39 @@ fn cached_marketplace_list(
     path: &Path,
     icons: &Path,
     fingerprint: Option<&str>,
+    mut cacheable: bool,
     build: impl FnOnce(&mut bool) -> Result<Value, String>,
-) -> Result<Value, String> {
-    if let Some(cached) = fingerprint
-        .and_then(|key| read_marketplace_cache(path, key))
-        .filter(|cached| marketplace_icons_present(icons, cached))
-    {
-        return Ok(cached);
+) -> Value {
+    let previous = fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<MarketplaceDiskCache>(&data).ok())
+        .filter(|cache| {
+            cache.version == MARKETPLACE_CACHE_VERSION
+                && cache.packages["packages"].is_array()
+                && marketplace_icons_present(icons, &cache.packages)
+        });
+    if let Some(cache) = &previous {
+        if Some(cache.fingerprint.as_str()) == fingerprint {
+            return cache.packages.clone();
+        }
     }
-    let mut cacheable = true;
-    let built = build(&mut cacheable)?;
-    if let Some(key) = fingerprint.filter(|_| cacheable) {
-        let _ = write_marketplace_cache(path, key, &built);
+    match build(&mut cacheable) {
+        Ok(packages) => {
+            if let Some(key) = fingerprint.filter(|_| cacheable) {
+                let _ = write_marketplace_cache(path, key, &packages);
+            }
+            packages
+        }
+        Err(error) => {
+            // Stale data is only returned alongside an explicit error. Do not
+            // mark it fresh or overwrite the last successful disk snapshot.
+            let mut response = previous
+                .map(|cache| cache.packages)
+                .unwrap_or_else(|| json!({}));
+            response["load_error"] = json!(error);
+            response
+        }
     }
-    Ok(built)
-}
-
-fn read_marketplace_cache(path: &Path, fingerprint: &str) -> Option<Value> {
-    let data = fs::read(path).ok()?;
-    let cache: MarketplaceDiskCache = serde_json::from_slice(&data).ok()?;
-    if cache.version != MARKETPLACE_CACHE_VERSION || cache.fingerprint != fingerprint {
-        return None;
-    }
-    if !cache.packages.is_object() {
-        return None;
-    }
-    Some(cache.packages)
 }
 
 fn write_marketplace_cache(path: &Path, fingerprint: &str, packages: &Value) -> Result<(), String> {
@@ -2227,21 +2235,68 @@ mod tests {
                 "packages": {"packages": [{"icon_url": ""}]}
             });
             fs::write(&path, old.to_string()).unwrap();
-            assert!(read_marketplace_cache(&path, "a").is_none());
+            let rebuilt = cached_marketplace_list(&path, &icons, Some("a"), false, |_| {
+                Ok(json!({"packages": []}))
+            });
+            assert_eq!(rebuilt["packages"], json!([]));
         }
         fs::remove_file(&path).unwrap();
-        let failed = cached_marketplace_list(&path, &icons, Some("a"), load).unwrap();
+        let failed = cached_marketplace_list(&path, &icons, Some("a"), true, load);
         assert_eq!(failed["packages"][0]["icon_url"], "");
         assert!(!path.exists());
         fs::remove_file(&icons).unwrap();
-        let good = cached_marketplace_list(&path, &icons, Some("a"), load).unwrap();
+        let good = cached_marketplace_list(&path, &icons, Some("a"), true, load);
         assert_ne!(good["packages"][0]["icon_url"], "");
         assert!(marketplace_icons_present(&icons, &good));
-        assert_eq!(read_marketplace_cache(&path, "a"), Some(good.clone()));
-        let hit = cached_marketplace_list(&path, &icons, Some("a"), |_| panic!("cache miss"));
-        assert_eq!(hit.unwrap(), good);
+        assert!(path.is_file());
+        let hit = cached_marketplace_list(&path, &icons, Some("a"), true, |_| panic!("cache miss"));
+        assert_eq!(hit, good);
         assert_eq!(fs::read(root.join("data")).unwrap(), b"readonly");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn marketplace_keeps_last_good_catalog_and_retries_after_load_failure() {
+        let dir = std::env::temp_dir().join(format!("onekvm-market-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("catalog");
+        let fail = |_: &mut bool| Err("cannot load architecture config".to_string());
+        let cold = cached_marketplace_list(&path, &dir, Some("a"), true, fail);
+        assert_eq!(cold["load_error"], "cannot load architecture config");
+        assert!(!path.exists());
+
+        let old = json!({"version": 8, "fingerprint": "a", "packages": {"packages": []}});
+        fs::write(&path, old.to_string()).unwrap();
+        let good = json!({"packages": [{"id": "demo", "installed": false}]});
+        let load = |_: &mut bool| Ok(good.clone());
+        assert_eq!(
+            cached_marketplace_list(&path, &dir, Some("a"), true, load),
+            good
+        );
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&saved).unwrap()["version"],
+            10
+        );
+        assert_eq!(
+            cached_marketplace_list(&path, &dir, Some("a"), true, fail),
+            good
+        );
+
+        let stale = cached_marketplace_list(&path, &dir, Some("b"), true, fail);
+        assert_eq!(stale["load_error"], cold["load_error"]);
+        assert_eq!(stale["packages"], good["packages"]);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        cached_marketplace_list(&path, &dir, Some("b"), false, |_| {
+            Ok(json!({"packages": []}))
+        });
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(
+            cached_marketplace_list(&path, &dir, Some("b"), true, load),
+            good
+        );
+        assert_ne!(fs::read(&path).unwrap(), saved);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

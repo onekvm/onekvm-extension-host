@@ -274,7 +274,7 @@ pub fn detail(id: &str) -> Result<CatalogEntry, String> {
     }
     let versions = installed_versions(id)?;
     if versions.is_empty() {
-        let extension = available_extensions()
+        let extension = available_extensions()?
             .remove(id)
             .ok_or_else(|| format!("extension {id:?} not found"))?;
         let mut item = entry_from_manifest(

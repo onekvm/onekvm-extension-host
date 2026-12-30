@@ -360,36 +360,66 @@ pub fn load_kernel_modules(extension: &Installed) -> Result<(), String> {
 }
 
 fn prepare_opkg_feed_config() -> Result<(), String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    let (_, gid) = sys::runtime_ids()?;
+    ensure_opkg_feed_config(
+        Path::new(paths::FEED_CONFIG),
+        (0, gid),
+        crate::storage::begin_write,
+    )
+}
 
-    let dir = Path::new(paths::OPKG_CONF_DIR);
-    std::fs::create_dir_all(dir).map_err(|e| format!("prepare opkg config dir: {e}"))?;
-    let (_, gid) = crate::sys::runtime_ids()?;
-    let dir_c = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| "invalid opkg config dir path".to_string())?;
-    // root:onekvm-extension + sticky: create onekvm-ext-*.conf, cannot unlink root files.
-    if unsafe { libc::chown(dir_c.as_ptr(), 0, gid) } != 0 {
-        return Err(format!(
-            "chown opkg config dir: {}",
-            std::io::Error::last_os_error()
-        ));
+fn ensure_opkg_feed_config(
+    path: &Path,
+    owner: (u32, u32),
+    begin_write: impl FnOnce() -> Result<crate::storage::WriteLease, String>,
+) -> Result<(), String> {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+
+    // root:onekvm-extension + sticky: allow new feeds but protect root files.
+    const MODE: u32 = 0o1775;
+    let dir = path.parent().ok_or("missing opkg config directory")?;
+    let disabled = paths::disabled_feed_path(path);
+    let has_feed = || -> std::io::Result<bool> { Ok(path.try_exists()? || disabled.try_exists()?) };
+    let correct_owner = |meta: &fs::Metadata| (meta.uid(), meta.gid()) == owner;
+    let correct_mode = |meta: &fs::Metadata| meta.mode() & 0o7777 == MODE;
+
+    // Reconciliation normally runs after userdata has returned to read-only.
+    // Even a same-owner chown would require a write lease.
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() && correct_owner(&meta) && correct_mode(&meta) => {
+            if has_feed().map_err(|e| format!("inspect opkg feed config: {e}"))? {
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("inspect opkg config dir: {e}"));
+        }
+        _ => {}
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1775))
-        .map_err(|e| format!("chmod opkg config dir: {e}"))?;
 
-    let path = Path::new(paths::FEED_CONFIG);
-    if !path.exists() && !paths::disabled_feed_path(path).exists() {
-        std::fs::write(
-            path,
-            b"# OneKVM system/default extension feed configuration\n",
-        )
-        .map_err(|e| format!("create opkg feed config: {e}"))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+    let mut lease = begin_write()?;
+    // Recheck after acquiring the lease. Another caller may have repaired it.
+    fs::create_dir_all(dir).map_err(|e| format!("prepare opkg config dir: {e}"))?;
+    let meta = fs::metadata(dir).map_err(|e| format!("inspect opkg config dir: {e}"))?;
+    if !correct_owner(&meta) {
+        chown(dir, Some(owner.0), Some(owner.1))
+            .map_err(|e| format!("chown opkg config dir: {e}"))?;
+    }
+    if !correct_mode(&meta) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(MODE))
+            .map_err(|e| format!("chmod opkg config dir: {e}"))?;
+    }
+    if !has_feed().map_err(|e| format!("inspect opkg feed config: {e}"))? {
+        let mut file =
+            fs::File::create_new(path).map_err(|e| format!("create opkg feed config: {e}"))?;
+        file.write_all(b"# OneKVM system/default extension feed configuration\n")
+            .map_err(|e| format!("write opkg feed config: {e}"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))
             .map_err(|e| format!("chmod opkg feed config: {e}"))?;
     }
-    Ok(())
+    lease.finish()
 }
 
 extern "C" {
@@ -640,6 +670,63 @@ mod tests {
         sandbox_arguments, unrestricted_host_arguments,
     };
     use std::collections::BTreeSet;
+
+    #[test]
+    fn opkg_config_skips_writes_for_enabled_and_disabled_feeds() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("onekvm-opkg-ro-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("feed.conf");
+        fs::write(&path, "custom").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1775)).unwrap();
+        let meta = fs::metadata(&dir).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        let deny = || panic!("a read-only reconciliation must not request a write lease");
+        super::ensure_opkg_feed_config(&path, owner, deny).unwrap();
+        let after = fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.ctime(), meta.ctime_nsec()),
+            (after.ctime(), after.ctime_nsec())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "custom");
+        let disabled = crate::paths::disabled_feed_path(&path);
+        fs::rename(&path, &disabled).unwrap();
+        super::ensure_opkg_feed_config(&path, owner, deny).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(disabled).unwrap(), "custom");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opkg_repairs_require_a_lease_and_preserve_existing_feeds() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("onekvm-opkg-fix-{}", std::process::id()));
+        let path = dir.join("feed.conf");
+        fs::create_dir(&dir).unwrap();
+        let meta = fs::metadata(&dir).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        fs::remove_dir(&dir).unwrap();
+        let deny = || Err("read-only".to_owned());
+        let allow = || Ok(crate::storage::WriteLease::default());
+        assert!(super::ensure_opkg_feed_config(&path, owner, deny).is_err());
+        assert!(!dir.exists());
+        super::ensure_opkg_feed_config(&path, owner, allow).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+        fs::write(&path, "keep").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(super::ensure_opkg_feed_config(&path, owner, deny).is_err());
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o775);
+        super::ensure_opkg_feed_config(&path, owner, allow).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o1775);
+        assert!(super::ensure_opkg_feed_config(&path, (owner.0, owner.1 ^ 1), deny).is_err());
+        assert!(super::ensure_opkg_feed_config(&path, (owner.0 ^ 1, owner.1), deny).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn permissions(values: &[&'static str]) -> BTreeSet<&'static str> {
         values.iter().copied().collect()

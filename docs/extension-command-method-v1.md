@@ -48,8 +48,10 @@ For the built-in `opkg-admin` method `list_packages`, callers can send
 omit `refresh` for the usual cached read. When the host returns `load_id`,
 poll the same method with `{"load_id":"…"}`. Polls include the latest
 `command_log`. The final response contains the catalog or `load_error` and
-consumes the request ID. A host that returns the catalog immediately has
-already completed the request.
+consumes the request ID. An immediate response follows the same contract.
+When a catalog read fails, the host returns `load_error` and leaves the last
+successful snapshot intact. If `packages` accompanies `load_error`, those
+entries are stale. Retry the request before treating them as current.
 
 ## Installation progress
 
