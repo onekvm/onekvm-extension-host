@@ -289,7 +289,7 @@ fn install_arguments(args: &[String]) -> Result<(&str, Option<bool>), String> {
     Ok((id, install_option(&args[2..])?))
 }
 
-fn write_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
+pub(crate) fn write_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     let mut stdout = io::stdout();
     serde_json::to_writer(&mut stdout, value).map_err(|e| e.to_string())?;
     stdout.write_all(b"\n").map_err(|e| e.to_string())?;

@@ -1,3 +1,5 @@
+pub mod kvmfs;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -523,36 +525,64 @@ fn reply(result: Result<(), String>) -> Result<(), String> {
     output.flush().map_err(|err| err.to_string())
 }
 
-pub fn command(args: &[String]) -> Result<serde_json::Value, String> {
-    match args {
-        [] => (),
-        [arg] => match arg.as_str() {
-            "status" => (),
-            "reconcile" => {
-                reconcile(true)?;
-                return Ok(serde_json::Value::Null);
-            }
-            "boot" => {
-                activate_default()?;
-                return Ok(serde_json::Value::Null);
-            }
-            "auto" => set(Mode::Auto)?,
-            "rw" => set(Mode::Rw)?,
-            "ro" => set(Mode::Ro)?,
-            _ => return Err("storage-mode accepts status, auto, rw, ro or reconcile".into()),
-        },
-        _ => return Err("storage-mode accepts status, auto, rw, ro or reconcile".into()),
+struct Status {
+    policy: Mode,
+    read_only: bool,
+    inventory: Result<Vec<Holder>, String>,
+}
+
+impl Status {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "policy": self.policy,
+            "mount": if self.read_only { "ro" } else { "rw" },
+            "holders": self.inventory.as_ref().ok(),
+            "inventory_error": self.inventory.as_ref().err(),
+        })
+    }
+}
+
+fn storage_mode(mode: Option<Mode>) -> Result<Status, String> {
+    if let Some(mode) = mode {
+        set(mode)?;
     }
     sys::with_inventory_lock(|| {
         // An inventory error is explicit even if an administrator forced rw.
-        let inventory = holders();
-        Ok(serde_json::json!({
-            "policy": Mode::read()?,
-            "mount": if mounted_read_only()? { "ro" } else { "rw" },
-            "holders": inventory.as_ref().ok(),
-            "inventory_error": inventory.as_ref().err(),
-        }))
+        Ok(Status {
+            inventory: holders(),
+            policy: Mode::read()?,
+            read_only: mounted_read_only()?,
+        })
     })
+}
+
+pub fn command(args: &[String]) -> Result<serde_json::Value, String> {
+    match args {
+        [arg] if arg == "reconcile" => {
+            reconcile(true)?;
+        }
+        [arg] if arg == "boot" => activate_default()?,
+        _ => {
+            let mode = requested_mode(args)
+                .map_err(|_| "storage-mode accepts status, auto, rw, ro or reconcile")?;
+            return Ok(storage_mode(mode)?.json());
+        }
+    }
+    Ok(serde_json::Value::Null)
+}
+
+fn requested_mode(args: &[String]) -> Result<Option<Mode>, ()> {
+    match args {
+        [] => Ok(None),
+        [arg] => match arg.as_str() {
+            "status" => Ok(None),
+            "auto" => Ok(Some(Mode::Auto)),
+            "rw" => Ok(Some(Mode::Rw)),
+            "ro" => Ok(Some(Mode::Ro)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
 }
 
 fn set(mode: Mode) -> Result<(), String> {

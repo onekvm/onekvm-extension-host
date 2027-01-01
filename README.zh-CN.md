@@ -17,9 +17,13 @@
 二进制的符号链接）。Core 调用 `/usr/bin/onekvm-extension-host`。滚动升级
 期间仍提供 `onekvm-extension-manager`。
 
-运行 `kvmfs` 查看用户数据分区的策略、实际挂载状态和获准持续写入且已启用的插件。
-`kvmfs auto` 切换到按需写入，`kvmfs rw` 切换到持续可写。
-`kvmfs holders` 可单独列出获准持续写入且已启用的插件。
+运行 `kvmfs` 查看存储策略和当前读写状态。自动模式下，存储分区空闲时只读。
+编辑文件前运行 `kvmfs rw`，完成后运行 `kvmfs auto` 恢复自动模式。
+`kvmfs rw` 在重启后仍然生效。运行 `kvmfs ro` 可禁止写入，
+`kvmfs holders` 可列出需要持续写入的已启用插件。
+
+运行 `kvmfs --help` 查看命令。终端默认显示易读文本，管道和文件重定向默认输出 JSON。
+脚本可用 `kvmfs --json` 指定 JSON，未分配终端的 SSH 会话可用 `kvmfs --text` 显示文本。
 
 ## 插件市场大小
 

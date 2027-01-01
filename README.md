@@ -9,9 +9,15 @@ extension manager CLI: no arguments start `org.onekvm.ExtensionHost1`, while
 `/usr/bin/onekvm-extension-host`. `onekvm-extension-manager` remains as a
 compatibility symlink.
 
-Run `kvmfs` to see the userdata policy, mount mode and enabled plugins holding
-continuous write access. Use `kvmfs auto` for on-demand writes or `kvmfs rw` to keep
-userdata writable. `kvmfs holders` lists these plugins.
+Run `kvmfs` to see the storage policy and current access. In automatic mode,
+storage is read-only when idle. Run `kvmfs rw` before editing files and
+`kvmfs auto` when done. `kvmfs rw` stays in effect across reboots.
+Use `kvmfs ro` to block writes and `kvmfs holders` to list enabled plugins
+that require continuous write access.
+
+`kvmfs --help` lists the commands. Output defaults to readable text in a
+terminal and JSON in pipes and files. Use `kvmfs --json` for scripts or
+`kvmfs --text` for readable output over SSH without a terminal.
 
 Environment packages (`kind: environment`) are ready after installation. They
 have no enable switch or resident service. Their declared kernel modules are
