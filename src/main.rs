@@ -48,13 +48,19 @@ fn main() {
         .next()
         .unwrap_or_else(|| "onekvm-extension-host".into());
     let rest: Vec<String> = arguments.collect();
-    let result = if rest.first().map(String::as_str) == Some("--plugin-helper") {
+    let name = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("onekvm-extension");
+    let result = if name == "kvmfs" {
+        storage::kvmfs::run(&rest).map_err(Into::into)
+    } else if rest.first().map(String::as_str) == Some("--plugin-helper") {
         helper::run(rest.into_iter().skip(1).collect())
     } else if rest.first().map(String::as_str) == Some("--runtime-image") {
         runtime_image::command(&rest[1..]).map_err(Into::into)
     } else if rest.first().map(String::as_str) == Some("job-run") {
         job::run(&argv0, &rest[1..])
-    } else if rest.is_empty() && is_host_binary(&argv0) {
+    } else if rest.is_empty() && name == "onekvm-extension-host" {
         run_host(
             transaction::Layout::default(),
             repair_host_permissions,
@@ -65,20 +71,9 @@ fn main() {
         cli::run(&argv0, &rest)
     };
     if let Err(err) = result {
-        let name = std::path::Path::new(&argv0)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("onekvm-extension-host");
         eprintln!("{name}: {err}");
         std::process::exit(1);
     }
-}
-
-fn is_host_binary(argv0: &str) -> bool {
-    std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .is_some_and(|name| name == "onekvm-extension-host")
 }
 
 fn repair_host_permissions() -> Result<(), Box<dyn std::error::Error>> {
