@@ -5,9 +5,19 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+# An interrupted broker can exit before its client, even on a clean stop.
+# Wait outside the manager lock and release the exclusive lock before
+# reconciliation rechecks the policy and takes its own locks.
+ExecStartPre=/usr/bin/flock -x -F /run/onekvm/userdata-write.lock /usr/bin/true
+TimeoutStartSec=infinity
+UMask=0077
 ExecStart=/usr/bin/onekvm-extension-host storage-reconcile-service
-RestartForceExitStatus=75
+# A temporarily unreadable policy or unfinished transaction can outlive
+# the last writer. Retry without requiring a new write to trigger recovery.
+Restart=on-failure
 RestartSec=5s
+RestartSteps=5
+RestartMaxDelaySec=5min
 StandardOutput=null
 CapabilityBoundingSet=CAP_SYS_ADMIN
 NoNewPrivileges=yes

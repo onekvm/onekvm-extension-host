@@ -38,14 +38,16 @@ enum Mode {
 impl Mode {
     fn read() -> Result<Self, String> {
         let ready = Path::new(AUTO_READY).try_exists().map_err(|err| err.to_string())?;
-        let stored = fs::read_to_string(POLICY);
-        if stored.as_ref().is_ok_and(|value| value.trim() == "ro") {
-            return Ok(Self::Ro);
-        }
-        if !ready && Path::new(NANO_BOOT).try_exists().map_err(|err| err.to_string())? {
-            return Ok(Self::Rw);
-        }
+        let nano = !ready && Path::new(NANO_BOOT).try_exists().map_err(|err| err.to_string())?;
+        Self::resolve(fs::read_to_string(POLICY), ready, nano)
+    }
+
+    fn resolve(stored: io::Result<String>, ready: bool, nano: bool) -> Result<Self, String> {
         match stored {
+            Ok(value) if value.trim() == "ro" => Ok(Self::Ro),
+            // Only a valid automatic policy may bypass the broker during
+            // NanoKVM startup. A damaged policy must never grant a write.
+            Ok(value) if value.trim() == "auto" && nano && !ready => Ok(Self::Rw),
             Ok(value) if value.trim() == "auto" => Ok(Self::Auto),
             Ok(value) if value.trim() == "rw" => Ok(Self::Rw),
             Ok(_) => Err("invalid userdata write policy".into()),
@@ -233,6 +235,57 @@ pub fn lease_stdio() -> Result<(), String> {
     lease.finish()
 }
 
+/// systemd stops socket activation during shutdown. Serialize this single,
+/// fixed operation locally with the same locks used by the write broker.
+/// Restore the previous mount mode before releasing the remount lock.
+pub fn random_seed(action: &str) -> Result<(), String> {
+    if !matches!(action, "load" | "save") {
+        return Err("expected random seed load or save".into());
+    }
+    fs::create_dir_all("/run/onekvm").map_err(|e| e.to_string())?;
+    let _lease = open_lock(LEASE_LOCK, libc::LOCK_SH).map_err(|e| e.to_string())?;
+    let mode = Mode::read()?;
+    if mode == Mode::Ro {
+        // Loading with SYSTEMD_RANDOM_SEED_CREDIT=force requires rotation.
+        // Only mix the saved seed into the pool when it cannot be replaced.
+        if action == "load" {
+            match File::open("/var/lib/systemd/random-seed") {
+                Ok(seed) => {
+                    let mut pool = OpenOptions::new()
+                        .write(true)
+                        .open("/dev/urandom")
+                        .map_err(|e| e.to_string())?;
+                    io::copy(&mut seed.take(1024 * 1024), &mut pool).map_err(|e| e.to_string())?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        return Ok(());
+    }
+    let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|e| e.to_string())?;
+    let restore = mode == Mode::Auto && mounted_read_only()?;
+    if restore {
+        apply(false)?;
+    }
+    let result = (|| {
+        fs::create_dir_all("/data/system").map_err(|e| e.to_string())?;
+        let status = Command::new("/usr/lib/systemd/systemd-random-seed")
+            .arg(action)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("random seed {action}: {status}"))
+        }
+    })();
+    if restore {
+        apply(true)?;
+    }
+    result
+}
+
 pub fn run_with_write(args: &[String]) -> Result<(), String> {
     let (command, args) = args.split_first().ok_or("storage-with-write requires a command")?;
     let plugins = if command == "/usr/libexec/onekvm/opkg" {
@@ -386,16 +439,17 @@ fn protect_inventory(mode: Mode) -> Result<Vec<Holder>, String> {
     }
 }
 
-fn reconcile(wait: bool) -> Result<(), String> {
+// A false result means another writer still owns the write window.
+fn reconcile(wait: bool) -> Result<bool, String> {
     if Mode::read()? != Mode::Auto {
-        return Ok(());
+        return Ok(true);
     }
     let check = || {
         // A package mutation owns the manager lock for the whole transaction.
         // Configuration writers own a shared lease, even in explicit rw mode.
         let _leases = match open_lock(LEASE_LOCK, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(lock) => lock,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(format!("lock userdata leases: {err}")),
         };
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
@@ -405,28 +459,35 @@ fn reconcile(wait: bool) -> Result<(), String> {
         if Mode::read()? == Mode::Auto {
             protect_inventory(Mode::Auto)?;
         }
-        Ok(())
+        Ok(true)
     };
     let result = if wait { sys::with_inventory_lock(check) } else { sys::try_with_inventory_lock(check) };
     match result {
-        Err(err) if err == sys::BUSY => Ok(()),
+        Err(err) if err == sys::BUSY => Ok(false),
         result => result,
     }
 }
 
+fn drain_writers() -> Result<(), String> {
+    // Do not hold the manager lock while waiting for package hooks to exit.
+    open_lock(LEASE_LOCK, libc::LOCK_EX).map(drop).map_err(|err| err.to_string())
+}
+
 pub fn reconcile_service() -> Result<(), String> {
-    // A successful synchronous release may already have remounted userdata.
-    // Avoid taking the manager lock for the duplicate completion notification.
-    if Mode::read()? == Mode::Auto && mounted_read_only()? {
-        return Ok(());
-    }
-    match reconcile(true) {
-        Err(error) if error.starts_with(REMOUNT_BUSY) => {
-            eprintln!("{error}");
-            std::process::exit(75);
+    while Mode::read()? == Mode::Auto && !mounted_read_only()? {
+        match reconcile(true) {
+            Ok(true) => break,
+            // A new client can arrive after ExecStartPre. If its broker
+            // exits now, systemd may merge both completion jobs into ours.
+            Ok(false) => drain_writers()?,
+            Err(error) if error.starts_with(REMOUNT_BUSY) => {
+                eprintln!("{error}");
+                std::process::exit(75);
+            }
+            Err(error) => return Err(error),
         }
-        result => result,
     }
+    Ok(())
 }
 
 pub fn broker() -> Result<(), String> {
@@ -451,7 +512,7 @@ pub fn broker() -> Result<(), String> {
     let received = io::stdin()
         .read(&mut command)
         .map_err(|err| err.to_string())?;
-    let result = match reconcile(false) {
+    let result = match reconcile(false).map(|_| ()) {
         Err(error) if error.starts_with(REMOUNT_BUSY) => {
             // The write finished and syncfs succeeded. The systemd completion
             // unit retries the read-only remount after remaining users exit.
@@ -500,14 +561,17 @@ fn activate_default() -> Result<(), String> {
     if mode != Mode::Rw {
         // Drain writers that began before the default changed. Their shared
         // locks outlive a client crash, but they did not contact the broker.
-        // Do this outside the manager lock so package hooks can finish.
-        drop(open_lock(LEASE_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?);
+        drain_writers()?;
     }
     if mode == Mode::Ro {
         let _mount = open_lock(REMOUNT_LOCK, libc::LOCK_EX).map_err(|err| err.to_string())?;
-        apply(true)
+        // A manual switch may have completed while we drained early writers.
+        if Mode::read()? == Mode::Ro {
+            apply(true)?;
+        }
+        Ok(())
     } else {
-        reconcile(true)
+        reconcile(true).map(|_| ())
     }
 }
 
@@ -633,4 +697,22 @@ fn set(mode: Mode) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_nano_writes_require_a_valid_policy_or_a_fresh_install() {
+        let early = |policy| Mode::resolve(policy, false, true);
+        assert!(matches!(early(Ok("ro\n".into())), Ok(Mode::Ro)));
+        assert!(matches!(early(Ok("rw".into())), Ok(Mode::Rw)));
+        assert!(matches!(early(Ok("auto".into())), Ok(Mode::Rw)));
+        assert!(matches!(early(Err(io::ErrorKind::NotFound.into())), Ok(Mode::Rw)));
+        assert!(early(Ok("invalid".into())).is_err());
+        assert!(early(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(matches!(Mode::resolve(Ok("auto".into()), true, true), Ok(Mode::Auto)));
+        assert!(matches!(Mode::resolve(Ok("auto".into()), false, false), Ok(Mode::Auto)));
+    }
 }

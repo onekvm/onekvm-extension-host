@@ -58,6 +58,9 @@ pub fn run(argv0: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
     if args[0] == "storage-write-lease" && args.len() == 1 {
         return Ok(crate::storage::lease_stdio()?);
     }
+    if args[0] == "storage-random-seed" && args.len() == 2 {
+        return Ok(crate::storage::random_seed(&args[1])?);
+    }
     if args[0] == "storage-with-write" {
         return Ok(crate::storage::run_with_write(&args[1..])?);
     }

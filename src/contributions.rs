@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -167,6 +168,24 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn clean_start_seeds_generation_and_restart_preserves_it_until_mutation() {
+        let dir = std::env::temp_dir().join(format!("onekvm-contributions-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("generation");
+        initialize_generation_at(&path).unwrap();
+        let initial = fs::metadata(&path).unwrap();
+        assert!(initial.len() > 0);
+        assert_eq!(initial.mode() & 0o777, 0o644);
+        initialize_generation_at(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), initial.ino());
+        publish_generation(&path).unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), initial.ino());
+        assert!(initialize_generation_at(&path.join("invalid")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn registry_tracks_provider_and_rejects_primary_and_alias_collisions() {
@@ -335,17 +354,29 @@ fn valid_point(value: &str) -> bool {
     paths::valid_id(owner) && paths::valid_id(name)
 }
 
+pub fn initialize_generation() -> Result<(), String> {
+    initialize_generation_at(Path::new(paths::CONTRIBUTIONS_GENERATION))
+}
+
+fn initialize_generation_at(path: &Path) -> Result<(), String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        publish_generation(path)?;
+    }
+    Ok(())
+}
+
 /// Generic change token for every contribution consumer, atomically published
 /// after state mutations. Consumers watch its parent with inotify and reconcile on
 /// startup/reattachment, including after host restarts. Never contains extension settings.
 pub fn changed() -> Result<(), String> {
+    publish_generation(Path::new(paths::CONTRIBUTIONS_GENERATION))
+}
+
+fn publish_generation(path: &Path) -> Result<(), String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
-    crate::sys::atomic_write(
-        std::path::Path::new(paths::CONTRIBUTIONS_GENERATION),
-        format!("{now}-{}\n", std::process::id()).as_bytes(),
-        0o644,
-    )
+    let token = format!("{now}-{}\n", std::process::id());
+    crate::sys::atomic_write(path, token.as_bytes(), 0o644)
 }

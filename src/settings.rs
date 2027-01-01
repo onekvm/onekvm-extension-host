@@ -320,9 +320,11 @@ pub fn repair_settings_output_permission(id: &str) -> Result<(), String> {
     if info.gid() == gid && info.mode() & 0o7777 == 0o640 {
         return Ok(());
     }
+    let mut lease = crate::storage::begin_write()?;
     if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, gid) } != 0 {
         return Err(format!("set extension settings output group for {id}"));
     }
     file.set_permissions(fs::Permissions::from_mode(0o640))
-        .map_err(|e| format!("set extension settings output mode for {id}: {e}"))
+        .map_err(|e| format!("set extension settings output mode for {id}: {e}"))?;
+    lease.finish()
 }

@@ -84,7 +84,16 @@ fn package_fields_from_databases(
     );
     // Persist only validated package metadata; failure to save must not hide known dependencies.
     if fs::read(&saved).ok().as_deref() != Some(record.as_bytes()) {
-        let _ = crate::sys::atomic_write(&saved, record.as_bytes(), 0o600);
+        let save = || -> Result<(), String> {
+            if let Some(mut lease) = crate::storage::begin_write_unless_read_only()? {
+                crate::sys::atomic_write(&saved, record.as_bytes(), 0o600)?;
+                lease.finish()?;
+            }
+            Ok(())
+        };
+        if let Err(err) = save() {
+            eprintln!("cannot cache package metadata {}: {err}", saved.display());
+        }
     }
     Some(fields)
 }

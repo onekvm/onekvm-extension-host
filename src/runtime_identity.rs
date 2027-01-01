@@ -198,11 +198,17 @@ fn shadow(command: &str, arguments: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn account(manifest: &Manifest) -> Result<Option<Account>, String> {
+fn account(
+    manifest: &Manifest,
+    require_write: &mut impl FnMut() -> Result<(), String>,
+) -> Result<Option<Account>, String> {
     let path = record_path(&manifest.id);
     let record = match read_record(&path)? {
         Some(record) => record,
-        None if manifest.runtime_identity.is_some() => reserve(&manifest.id, &Accounts::load()?)?,
+        None if manifest.runtime_identity.is_some() => {
+            require_write()?;
+            reserve(&manifest.id, &Accounts::load()?)?
+        }
         None => return Ok(None),
     };
     if record.extension != manifest.id || !(FIRST_SYSTEM_ID..=LAST_SYSTEM_ID).contains(&record.id) {
@@ -219,6 +225,7 @@ fn account(manifest: &Manifest) -> Result<Option<Account>, String> {
     if manifest.runtime_identity.is_none() || (user && group) {
         return Ok(Some(account));
     }
+    require_write()?;
     let number = account.id.to_string();
     if !group {
         shadow("groupadd", &["--system", "--gid", &number, &account.name])?;
@@ -263,41 +270,43 @@ pub fn prepare(
         state::prepare_runtime_dirs(&manifest.id)?;
         return Ok(None);
     }
-    let mut write = crate::storage::begin_write()?;
-    let result = prepare_with_write(manifest, quiesce);
-    match result {
-        Ok(account) => {
-            write.finish()?;
-            Ok(account)
+    // An existing account and registry lock also work on read-only userdata.
+    // Keep the same lock inode for provisioning and ordinary starts.
+    let mut lease = None;
+    let mut require_write = || -> Result<(), String> {
+        if lease.is_none() {
+            lease = Some(crate::storage::begin_write()?);
         }
-        Err(error) => Err(error),
-    }
-}
-
-fn prepare_with_write(
-    manifest: &Manifest,
-    quiesce: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<Account>, String> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(REGISTRY)
-        .map_err(|e| format!("create extension account registry: {e}"))?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(Path::new(REGISTRY).join("lock"))
-        .map_err(|e| format!("open extension account lock: {e}"))?;
+        Ok(())
+    };
+    let path = Path::new(REGISTRY).join("lock");
+    let lock = match File::open(&path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            require_write()?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(REGISTRY)
+                .map_err(|e| format!("create extension account registry: {e}"))?;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("open extension account lock: {e}"))?
+        }
+        Err(e) => return Err(format!("open extension account lock: {e}")),
+    };
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(format!(
             "lock extension accounts: {}",
             io::Error::last_os_error()
         ));
     }
-    let Some(account) = account(manifest)? else {
+    let Some(account) = account(manifest, &mut require_write)? else {
         state::prepare_runtime_dirs(&manifest.id)?;
         return Ok(None);
     };
@@ -333,6 +342,9 @@ fn prepare_with_write(
         .flatten()
         .any(|uid| uid != target.0)
     {
+        if data_owner.is_some_and(|uid| uid != target.0) {
+            require_write()?;
+        }
         quiesce()?;
         for (path, uid) in [(&data, data_owner), (&sockets, socket_owner)] {
             if uid.is_some_and(|uid| uid != target.0) {
@@ -342,6 +354,10 @@ fn prepare_with_write(
         }
     }
     prepare_runtime_dirs(manifest, &data, &runtime, target)?;
+    drop(lock);
+    if let Some(mut lease) = lease {
+        lease.finish()?;
+    }
     Ok(manifest.runtime_identity.map(|_| account))
 }
 
@@ -413,11 +429,10 @@ fn edit_core_access(path: &Path, sockets: bool, apply: bool) -> io::Result<()> {
                 existing.len(),
             )
         };
-        let result = if apply {
+        if apply {
             if length == acl.len() as isize && existing == acl {
                 continue;
             }
-            unsafe { libc::fsetxattr(fd, name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) }
         } else {
             if length == -1 {
                 let error = io::Error::last_os_error();
@@ -430,6 +445,17 @@ fn edit_core_access(path: &Path, sockets: bool, apply: bool) -> io::Result<()> {
             if length != acl.len() as isize || existing != acl {
                 continue;
             }
+        }
+        // Routed sockets live in /run. Only an actual ACL change in the
+        // persistent app-data tree needs to wake the storage broker.
+        let _lease = if path.starts_with(paths::APP_DATA_ROOT) {
+            Some(crate::storage::begin_write().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let result = if apply {
+            unsafe { libc::fsetxattr(fd, name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) }
+        } else {
             unsafe { libc::fremovexattr(fd, name.as_ptr()) }
         };
         if result != 0 {

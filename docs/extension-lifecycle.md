@@ -12,7 +12,11 @@ settings. Controller-managed services and services with an explicit systemd unit
 retain their existing action handlers; read-only settings are not rewritten.
 
 All state changes publish the atomic generic change token
-`/run/onekvm/contributions-generation`. Consumers subscribe to the parent
+`/run/onekvm/contributions-generation`. After successful startup recovery
+under the manager lock, the host creates the token if missing, even on a
+boot without state changes. A restart preserves an existing token. If recovery
+is deferred or initialization fails, Core retains its short cache lifetime
+while the token is absent. Consumers subscribe to the parent
 directory with inotify before initial
 discovery, so first creation and atomic replacement are observed. Reconcile on
 startup, watcher reattachment and queue overflow; periodic discovery is not

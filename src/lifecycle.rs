@@ -412,7 +412,7 @@ pub fn service_action(id: &str, service: &str, action: &str) -> Result<(), Strin
             _ => unreachable!(),
         };
     }
-    let (registered_service, controller, enabled, start_settings) = sys::with_lock(|| {
+    let resolved = sys::with_lock(|| {
         let state = read_state(id)?;
         if state.active_version.is_empty() {
             return Err(format!("extension {id} is not active"));
@@ -425,13 +425,22 @@ pub fn service_action(id: &str, service: &str, action: &str) -> Result<(), Strin
             .find(|item| item.id == service)
             .cloned()
             .ok_or_else(|| format!("extension {id} does not register service {service}"))?;
-        Ok((
+        // PID 1 writes the persistent links under /etc. Keep the same
+        // write lease and manifest selection until the D-Bus call returns.
+        if !registered_service.unit.is_empty() && matches!(action, "enable" | "disable") {
+            sandbox::unit_action(action, &registered_service.unit)?;
+            return Ok(None);
+        }
+        Ok(Some((
             registered_service,
             extension.manifest.controller.is_some(),
             state.enabled,
             service_start_settings(&extension.manifest),
-        ))
+        )))
     })?;
+    let Some((registered_service, controller, enabled, start_settings)) = resolved else {
+        return Ok(());
+    };
     if !registered_service.unit.is_empty() {
         return sandbox::unit_action(action, &registered_service.unit);
     }
