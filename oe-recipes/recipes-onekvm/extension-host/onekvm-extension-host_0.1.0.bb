@@ -103,7 +103,17 @@ do_install() {
 SYSTEMD_SERVICE:${PN} = "onekvm-extension-host.service"
 SYSTEMD_AUTO_ENABLE:${PN} = "disable"
 
-RDEPENDS:${PN} += "opkg systemd gnupg-gpg onekvm-feed-key wget openssl-bin erofs-utils-dump"
+# Ship the drop-in with the binary that implements its command. Older
+# component sources must continue using the original systemd unit.
+do_install:append:onekvm-nanokvm() {
+    if [ -f ${S}/packaging/60-onekvm-random-seed.conf ]; then
+        install -Dm0644 ${S}/packaging/60-onekvm-random-seed.conf \
+            ${D}${systemd_system_unitdir}/systemd-random-seed.service.d/60-onekvm-random-seed.conf
+    fi
+}
+FILES:${PN}:append:onekvm-nanokvm = " ${systemd_system_unitdir}/systemd-random-seed.service.d/60-onekvm-random-seed.conf"
+
+RDEPENDS:${PN} += "opkg systemd gnupg-gpg onekvm-feed-key wget openssl-bin erofs-utils-dump util-linux-flock"
 RPROVIDES:${PN} += "onekvm-plugin-manager"
 RPROVIDES:${PN} += "onekvm-extension-runtime-image"
 RDEPENDS:${PN} += "shadow"

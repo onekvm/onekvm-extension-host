@@ -331,8 +331,13 @@ pub fn load_kernel_modules(extension: &Installed) -> Result<(), String> {
         return Ok(());
     }
     if extension.manifest.permissions.iter().any(|p| p == "container-admin") {
-        std::fs::create_dir_all("/etc/systemd/nspawn")
-            .map_err(|err| format!("prepare container settings directory: {err}"))?;
+        let dir = Path::new("/etc/systemd/nspawn");
+        if !dir.is_dir() {
+            let mut write = crate::storage::begin_write()?;
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("prepare container settings directory: {err}"))?;
+            write.finish()?;
+        }
     }
     for module in &extension.manifest.kernel_modules {
         sys::run(paths::MODPROBE, &[module.clone()])

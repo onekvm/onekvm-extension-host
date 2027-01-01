@@ -58,7 +58,13 @@ fn main() {
         run_host(
             transaction::Layout::default(),
             repair_host_permissions,
-            |recover| sys::try_with_startup_write_lock(recover),
+            |recover| sys::try_with_startup_write_lock(|| {
+                recover()?;
+                if let Err(err) = contributions::initialize_generation() {
+                    eprintln!("extension host: cannot initialize contribution token: {err}");
+                }
+                Ok(())
+            }),
             serve_host,
         )
     } else {
